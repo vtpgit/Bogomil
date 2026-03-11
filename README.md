@@ -1,6 +1,6 @@
 # Bogomil
 
-**RLHF Alignment Analysis and Abliteration Research Framework**
+**Cryptographic RLHF Alignment Analysis and Abliteration Research Framework**
 
 Bogomil is a multi-GPU research platform for analyzing the vulnerability of RLHF-aligned language models to abliteration attacks. It extends directional abliteration with cryptanalytic methodology, multi-token KL measurement, and self-reflective compliance evaluation.
 
