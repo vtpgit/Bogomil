@@ -1,8 +1,4 @@
-# Bogomil
-
-**Cryptographic RLHF Alignment Analysis and Abliteration Research Framework**
-
-# Bogomil: Adaptive Differential Cryptanalysis of RLHF Alignment
+# Bogomil: Adaptive Cryptographic RLHF Alignment Analysis and Abliteration Research Framework
 
 ---
 
