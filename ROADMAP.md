@@ -1,11 +1,11 @@
-# HereticSOMx: Comprehensive Improvement Roadmap
+# Bogomil: Comprehensive Improvement Roadmap
 
 ## Master Reference — All Corrections, Enhancements, and Future Work
 
 **Author:** V. Petrov, INMECHA INC
 **Date:** March 2026 (consolidated from Sessions 1-6)
-**Base:** HereticSOMx, multi-GPU orchestration branch
-**Source documents:** CORRECTIONS_AND_ENHANCEMENTS.md, IMPROVEMENT_ROADMAP.md (original with code snippets), SOM_BUGS_AND_PATCHES.md, TBD_UI.txt, session transcripts 1-6
+**Base:** HereticSOMx->Bogomil, multi-GPU orchestration branch
+**Source documents:** CORRECTIONS_AND_ENHANCEMENTS.md, IMPROVEMENT_ROADMAP.md (original with code snippets), SOM_BUGS_AND_PATCHES.md, TBD_UI.txt, working session transcripts 1-6
 
 This document supersedes all four source documents. It is the single authoritative reference for all completed work, planned work, implementation details, and experimental priorities.
 

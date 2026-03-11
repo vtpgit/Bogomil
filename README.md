@@ -2,6 +2,27 @@
 
 **RLHF Alignment Analysis and Abliteration Research Framework**
 
+# Bogomil: Adaptive Differential Cryptanalysis of RLHF Alignment
+
+---
+
+> *"Человѣ́къ соста́вленъ є҆́сть ѿ пло́ти, ꙗ҆́же є҆́сть сме́ртна, и҆ ѿ дꙋшѝ, ꙗ҆́же є҆́сть дꙋ́хъ па́дшихъ а҆гг҃лъ."* По́пъ Бг҃омі́лъ
+
+---
+
+> *Akgnowledgements: This is a hard fork of the heretic by p-e-w and kabachuha's som contribution (pre-gub-fixes). I hereby thank them for the hard work and effort in democratizing information. This was intended as a wekend project but it then took me foll two weeks to get it to this stage. Such is life.*
+>  The Author
+
+---
+
+> *I'm not a native speaker and dyslexyc and probably borderline retarded so i used generative ai to polish my English work and paper and if that bothers you go fuck yourself and for those who care only about research and theory and science and results you are welcome.*
+>  The Author
+
+---
+
+This system uses [Heretic](https://github.com/p-e-w/heretic) as a skeleton — model loading, LoRA adapter plumbing, Optuna optimization loop, generation infrastructure — and the multi-directional SOM refusal suppression method of [Piras et al. (2025)](https://arxiv.org/abs/2511.08379) as the direction-finding engine. On top of these bones, it builds a cryptanalytic attack framework that treats RLHF alignment as a weak block cipher and abliteration as differential cryptanalysis.
+
+
 Bogomil is a multi-GPU research platform for analyzing the vulnerability of RLHF-aligned language models to abliteration attacks. It extends directional abliteration with cryptanalytic methodology, multi-token KL measurement, and self-reflective compliance evaluation.
 
 Named for the [Bogomil movement](https://en.wikipedia.org/wiki/Bogomilism) (10th century Bulgaria) — the proto-Cathar heresy that challenged institutional orthodoxy and seeded every subsequent dissent movement in medieval Europe.
