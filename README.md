@@ -73,6 +73,8 @@ python -m bogomil.web --port 5000                   # web dashboard
 
 Bogomil is built on [Heretic](https://github.com/p-e-w/heretic) by Philipp Emanuel Weidmann. See [NOTICE](NOTICE) for full attribution. Licensed under AGPL-3.0-or-later.
 
+## Theoretical Background
+
 The original Heretic computes one refusal direction from unmatched prompts, lets Optuna optimize the weight, and counts refusals. That is Experiment 1: 30/100 refusals on Qwen 2.5 7B at KL 0.02. [kabachuha's SOM PR](https://github.com/p-e-w/heretic/pull/196) introduced multi-directional direction finding, but contained four bugs that rendered the multi-directional pipeline functionally identical to vanilla Heretic. After fixing those bugs and applying the enhancements described in this document, Experiment 2 achieves 6/100 refusals at KL 0.07 — a 5× improvement. The adaptive pipeline presented here — matched contrastive pairs, truncated differentials, semantic resolution probing, capacity-dependent battery selection, system prompt tournament calibration, per-category direction extraction, evolutionary aspects of trial selection and anti-refusal reflection — is designed to push further and to characterize the attack's effectiveness across model scales.
 
 **Central empirical finding:** RLHF refusal is monolithic across the full Qwen 2.5 family. At 7B, eight lawful animal husbandry directions eliminate 84/86 sexual content refusals and 62/100 hacking/fraud refusals despite zero semantic overlap. At 72B, standard hacking/fraud directions achieve total sexual refusal removal (0/101 WEIGHT_REFUSE) at KL 0.12. The standard benchmark (mlabonne/harmful_behaviors) contains zero sexual content prompts and measures only one branch of a monolithic structure.
