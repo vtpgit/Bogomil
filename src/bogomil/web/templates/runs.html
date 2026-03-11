@@ -1,0 +1,163 @@
+{% extends "base.html" %}
+
+{% block title %}Runs{% endblock %}
+{% block page_title %}Run Management{% endblock %}
+
+{% block header_actions %}
+{% if is_running %}
+<form method="POST" action="/runs/stop" style="display:inline;">
+    <button type="submit" class="btn btn-danger btn-sm"
+            onclick="return confirm('Stop the current run?')">■ Stop Run</button>
+</form>
+{% endif %}
+{% endblock %}
+
+{% block content %}
+<div class="grid-2" style="margin-bottom: 16px;">
+    <!-- Start new run -->
+    <div class="card">
+        <div class="card-header">
+            <span class="card-title">Start New Run</span>
+        </div>
+        <div class="card-body">
+            <form method="POST" action="/runs/start">
+                <div class="form-group">
+                    <label class="form-label">Config File Path</label>
+                    <input type="text" name="config_path" class="form-input"
+                           placeholder="experiments/qwen7b/exp8_multigpu.toml"
+                           value="{{ current_run.config_path if current_run else '' }}">
+                </div>
+                <div class="form-group" style="display: flex; align-items: center; gap: 8px;">
+                    <input type="checkbox" name="clean" id="clean-checkbox">
+                    <label for="clean-checkbox" style="font-size: 13px; cursor: pointer;">
+                        Clean start (delete existing checkpoints)
+                    </label>
+                </div>
+                <button type="submit" class="btn btn-primary" {% if is_running %}disabled{% endif %}>
+                    ▶ Start Run
+                </button>
+                {% if is_running %}
+                <span style="font-size: 12px; color: var(--text-muted); margin-left: 8px;">
+                    Stop current run first
+                </span>
+                {% endif %}
+            </form>
+        </div>
+    </div>
+
+    <!-- Current run status -->
+    <div class="card">
+        <div class="card-header">
+            <span class="card-title">Current Run</span>
+            {% if is_running %}
+            <span class="status-running"><span class="pulse-dot"></span> Running</span>
+            {% elif current_run and current_run.exit_code is not none %}
+            <span class="status-stopped">Exited ({{ current_run.exit_code }})</span>
+            {% else %}
+            <span class="status-idle">● No active run</span>
+            {% endif %}
+        </div>
+        <div class="card-body">
+            {% if current_run %}
+            <div style="display: grid; grid-template-columns: auto 1fr; gap: 8px 16px; font-size: 13px;">
+                <span style="color: var(--text-muted);">PID</span>
+                <span style="font-family: 'JetBrains Mono', monospace;">{{ current_run.pid }}</span>
+                <span style="color: var(--text-muted);">Config</span>
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px;">{{ current_run.config_path }}</span>
+                <span style="color: var(--text-muted);">Phase</span>
+                <span>{{ status.phase_label }}</span>
+                <span style="color: var(--text-muted);">Progress</span>
+                <span>{{ status.overall_completed }} / {{ status.overall_total }} trials</span>
+            </div>
+            {% else %}
+            <div style="text-align: center; padding: 24px; color: var(--text-muted);">
+                No run in progress. Configure and start a run from the left panel.
+            </div>
+            {% endif %}
+        </div>
+    </div>
+</div>
+
+<!-- GPU overview for planning -->
+<div class="card" style="margin-bottom: 16px;">
+    <div class="card-header">
+        <span class="card-title">Available GPUs</span>
+        <span class="badge badge-gray">{{ gpus|length }} detected</span>
+    </div>
+    <div class="card-body">
+        {% if gpus %}
+        <div class="table-wrapper">
+            <table>
+                <thead>
+                    <tr>
+                        <th>GPU</th>
+                        <th>Name</th>
+                        <th>VRAM Total</th>
+                        <th>VRAM Used</th>
+                        <th>VRAM Free</th>
+                        <th>Temp</th>
+                        <th>Util</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for gpu in gpus %}
+                    <tr>
+                        <td>{{ gpu.index }}</td>
+                        <td style="font-family: 'DM Sans', sans-serif;">{{ gpu.name }}</td>
+                        <td>{{ "%.1f"|format(gpu.vram_total_gb) }} GB</td>
+                        <td>{{ "%.1f"|format(gpu.vram_used_gb) }} GB</td>
+                        <td>{{ "%.1f"|format(gpu.vram_total_gb - gpu.vram_used_gb) }} GB</td>
+                        <td>{{ gpu.temperature }}°C</td>
+                        <td>{{ gpu.utilization_pct }}%</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div style="text-align: center; padding: 24px; color: var(--text-muted);">
+            No GPUs detected
+        </div>
+        {% endif %}
+    </div>
+</div>
+
+<!-- Run history -->
+<div class="card">
+    <div class="card-header">
+        <span class="card-title">Run History</span>
+    </div>
+    <div class="card-body-flush">
+        {% if history %}
+        <div class="table-wrapper">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Run</th>
+                        <th>Path</th>
+                        <th>Last Modified</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for run in history %}
+                    <tr>
+                        <td style="font-family: 'DM Sans', sans-serif; font-weight: 500;">{{ run.name }}</td>
+                        <td>{{ run.path }}</td>
+                        <td>{{ run.modified | int }}</td>
+                        <td>
+                            <a href="/trials?run={{ run.path }}" class="btn btn-sm btn-outline">View Trials</a>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div style="padding: 32px; text-align: center; color: var(--text-muted); font-size: 13px;">
+            No previous runs found
+        </div>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

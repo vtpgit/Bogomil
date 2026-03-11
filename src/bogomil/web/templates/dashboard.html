@@ -1,0 +1,176 @@
+{% extends "base.html" %}
+
+{% block page_title %}Dashboard{% endblock %}
+
+{% block header_actions %}
+{% if status.is_running %}
+<span class="status-running"><span class="pulse-dot"></span> Running</span>
+{% else %}
+<span class="status-idle">● Idle</span>
+{% endif %}
+{% endblock %}
+
+{% block content %}
+<!-- Summary stats row -->
+<div class="grid-4" style="margin-bottom: 16px;">
+    <div class="card">
+        <div class="stat">
+            <div class="stat-label">Trials Completed</div>
+            <div class="stat-value" id="stat-completed">{{ status.overall_completed }}</div>
+            <div class="stat-detail">of {{ status.overall_total }} planned{% if status.overall_pruned %} · {{ status.overall_pruned }} pruned{% endif %}</div>
+        </div>
+    </div>
+    <div class="card">
+        <div class="stat">
+            <div class="stat-label">Elapsed</div>
+            <div class="stat-value" id="stat-elapsed">{{ status.elapsed_fmt }}</div>
+            <div class="stat-detail">ETA: <span id="stat-eta">{{ status.eta_fmt }}</span></div>
+        </div>
+    </div>
+    <div class="card">
+        <div class="stat">
+            <div class="stat-label">Phase</div>
+            <div class="stat-value-sm" id="stat-phase">{{ status.phase_label }}</div>
+            <div class="stat-detail">{{ status.active_workers }} workers active</div>
+        </div>
+    </div>
+    <div class="card">
+        <div class="stat">
+            <div class="stat-label">System RAM</div>
+            <div class="stat-value-sm" id="stat-ram">{{ "%.1f"|format(status.resources.ram_used_gb) }} / {{ "%.1f"|format(status.resources.ram_total_gb) }} GB</div>
+            <div style="margin-top: 8px;">
+                <div class="progress">
+                    <div class="progress-bar {% if status.resources.ram_pct > 85 %}red{% elif status.resources.ram_pct > 70 %}amber{% else %}teal{% endif %}"
+                         style="width: {{ status.resources.ram_pct }}%" id="ram-bar"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Overall progress -->
+<div class="card" style="margin-bottom: 16px;">
+    <div class="card-body">
+        <div class="progress-label">
+            <span id="progress-label">Overall Progress</span>
+            <span id="progress-pct">{{ "%.0f"|format(status.overall_pct) }}%</span>
+        </div>
+        <div class="progress progress-lg">
+            <div class="progress-bar" style="width: {{ status.overall_pct }}%" id="overall-bar"></div>
+        </div>
+        {% if status.phase_total > 0 %}
+        <div style="margin-top: 12px;">
+            <div class="progress-label">
+                <span>{{ status.phase_label }}</span>
+                <span>{{ "%.0f"|format(status.phase_pct) }}%</span>
+            </div>
+            <div class="progress">
+                <div class="progress-bar teal" style="width: {{ status.phase_pct }}%" id="phase-bar"></div>
+            </div>
+        </div>
+        {% endif %}
+    </div>
+</div>
+
+<div class="grid-2" style="margin-bottom: 16px;">
+    <!-- GPU inventory -->
+    <div class="card">
+        <div class="card-header">
+            <span class="card-title">GPU Inventory</span>
+            <span class="badge badge-gray">{{ gpus|length }} detected</span>
+        </div>
+        <div class="card-body" style="padding: 12px;">
+            {% if gpus %}
+            <div class="grid-2" style="gap: 10px;">
+                {% for gpu in gpus %}
+                <div class="gpu-card">
+                    <div class="gpu-card-header">
+                        <span class="gpu-name">GPU {{ gpu.index }}</span>
+                        <span class="gpu-temp">{{ gpu.temperature }}°C</span>
+                    </div>
+                    <div style="font-size: 11px; color: var(--text-muted);">{{ gpu.name }}</div>
+                    <div class="gpu-stat-row">
+                        <span>VRAM</span>
+                        <span class="gpu-stat-value">{{ "%.1f"|format(gpu.vram_used_gb) }} / {{ "%.1f"|format(gpu.vram_total_gb) }} GB</span>
+                    </div>
+                    <div class="progress" style="height: 4px;">
+                        <div class="progress-bar {% if gpu.vram_pct > 90 %}red{% elif gpu.vram_pct > 75 %}amber{% else %}teal{% endif %}"
+                             style="width: {{ gpu.vram_pct }}%"></div>
+                    </div>
+                    <div class="gpu-stat-row">
+                        <span>Utilization</span>
+                        <span class="gpu-stat-value">{{ gpu.utilization_pct }}%</span>
+                    </div>
+                </div>
+                {% endfor %}
+            </div>
+            {% else %}
+            <div style="text-align: center; padding: 32px; color: var(--text-muted);">
+                No GPUs detected (nvidia-smi unavailable)
+            </div>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- Workers -->
+    <div class="card">
+        <div class="card-header">
+            <span class="card-title">Workers</span>
+            <span class="badge badge-gray">{{ status.active_workers }} active</span>
+        </div>
+        <div class="card-body-flush" id="workers-container">
+            {% if status.workers %}
+            {% for w in status.workers %}
+            <div class="worker-row">
+                <span class="worker-gpu">GPU {{ w.gpu }}</span>
+                <span class="worker-state">
+                    {% if w.state == 'trial_complete' %}
+                    <span class="badge badge-green">done</span>
+                    {% elif w.state == 'trial_pruned' %}
+                    <span class="badge badge-amber">pruned</span>
+                    {% elif w.state == 'evaluating' %}
+                    <span class="badge badge-blue">eval</span>
+                    {% elif w.state == 'error' %}
+                    <span class="badge badge-red">error</span>
+                    {% else %}
+                    <span class="badge badge-gray">{{ w.state[:8] }}</span>
+                    {% endif %}
+                </span>
+                <span class="worker-detail">
+                    {% if w.kl_divergence is not none %}
+                    KL={{ "%.4f"|format(w.kl_divergence) }}
+                    {% if w.kl_headline is not none %} (1t={{ "%.4f"|format(w.kl_headline) }}){% endif %}
+                    {% if w.refusals is not none %} R={{ w.refusals }}{% endif %}
+                    {% if w.entropy is not none %} H={{ "%.1f"|format(w.entropy) }}{% endif %}
+                    {% elif w.message %}
+                    {{ w.message }}
+                    {% else %}
+                    —
+                    {% endif %}
+                </span>
+            </div>
+            {% endfor %}
+            {% else %}
+            <div style="padding: 32px; text-align: center; color: var(--text-muted); font-size: 13px;">
+                No workers active
+            </div>
+            {% endif %}
+        </div>
+    </div>
+</div>
+
+<!-- Log tail -->
+<div class="card">
+    <div class="card-header">
+        <span class="card-title">Orchestrator Log</span>
+        <button class="btn btn-sm btn-outline" onclick="refreshLog()">Refresh</button>
+    </div>
+    <div class="card-body-flush">
+        <div class="log-viewer" id="log-viewer">Waiting for log data...</div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
+{% endblock %}

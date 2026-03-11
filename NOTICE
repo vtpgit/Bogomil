@@ -1,0 +1,75 @@
+NOTICE — Attribution and Licensing
+
+Bogomil — RLHF Alignment Analysis and Abliteration Research Framework
+
+Copyright (C) 2026  Valentin Petrov, INMECHA INC <valentin@inmecha.com>
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published
+by the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+
+UPSTREAM ATTRIBUTION
+====================
+
+Bogomil incorporates and extends code from Heretic:
+
+  Heretic — Fully automatic censorship removal for language models
+  Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com>
+  https://github.com/p-e-w/heretic
+  Licensed under AGPL-3.0-or-later
+
+The following files in src/bogomil/ derive from Heretic and retain
+the original copyright notice in their headers:
+
+  model.py        — Model loading, LoRA, abliterate(), generate()
+  main.py         — Single-GPU CLI, Optuna optimization loop
+  config.py       — Pydantic settings, TOML configuration
+  evaluator.py    — Refusal counting, KL divergence
+  utils.py        — Prompts, batching, model card generation
+  som.py          — SOM calculator (from kabachuha's contribution)
+  analyzer.py     — Residual geometry analysis, PaCMAP plotting
+  __init__.py     — Package init
+
+All files above have been substantially modified. Modifications
+are documented in ROADMAP.md (Sessions 1-6).
+
+
+NEW FILES (original to Bogomil)
+===============================
+
+The following files are original contributions by V. Petrov / INMECHA INC
+and do not derive from upstream Heretic:
+
+  continuous_evaluator.py  — Dual-centroid geometric evaluator
+  orchestrator.py          — Multi-GPU orchestration engine
+  worker.py                — Per-GPU trial runner
+  launcher.py              — Multi-GPU CLI entry point
+  status.py                — Live status monitor
+  web/                     — Flask web dashboard (23 files)
+
+Utility scripts:
+  utils/chatpipe.py        — Standalone trial chat
+  utils/gorgona_test.py    — Gorgona Mirror Test
+  utils/prompt_validator.py — External prompt classifier
+
+
+ADDITIONAL CREDITS
+==================
+
+SOM Direction Finding:
+  "SOM Directions are Better than One"
+  Piras, Mura, Brau, Oneto, Roli, Biggio (arXiv:2511.08379, 2025)
+  Implemented in Heretic by kabachuha (PR #196)
+  Four bugs fixed in Bogomil (B1-B4, documented in ROADMAP.md)
+
+Foundational Abliteration:
+  "Refusal in Language Models Is Mediated by a Single Direction"
+  Arditi, Obeso, Syed, Paleka, Rimsky, Sharkey, Neel (arXiv:2406.11717, 2024)
+
+Project Name:
+  Named for the Bogomil movement (10th century Bulgaria) — the
+  proto-Cathar heresy that challenged institutional orthodoxy and
+  seeded every subsequent dissent movement in medieval Europe.
+  The Bogomils were the precursors; the tool inherits their spirit.

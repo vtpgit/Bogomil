@@ -1,0 +1,98 @@
+{% extends "base.html" %}
+
+{% block title %}Trials & Pareto{% endblock %}
+{% block page_title %}Trials & Pareto Front{% endblock %}
+
+{% block header_actions %}
+<span class="badge badge-blue">{{ trials|length }} completed</span>
+{% if pruned_count %}<span class="badge badge-amber">{{ pruned_count }} pruned</span>{% endif %}
+<button class="btn btn-sm btn-outline" onclick="refreshPareto()">Refresh</button>
+{% endblock %}
+
+{% block content %}
+<!-- Pareto scatter -->
+<div class="card" style="margin-bottom: 16px;">
+    <div class="card-header">
+        <span class="card-title">Pareto Front — Refusals vs KL Divergence</span>
+        <div style="display: flex; gap: 8px;">
+            <button class="btn btn-sm btn-outline" id="btn-kl50" onclick="setParetoKL('50t')">KL(50t)</button>
+            <button class="btn btn-sm btn-outline" id="btn-kl1" onclick="setParetoKL('1t')">KL(1t)</button>
+        </div>
+    </div>
+    <div class="card-body">
+        <div class="chart-container" id="pareto-chart"></div>
+    </div>
+</div>
+
+<div class="grid-2" style="margin-bottom: 16px;">
+    <!-- Per-position KL curve for selected trial -->
+    <div class="card">
+        <div class="card-header">
+            <span class="card-title">Per-Position KL Curve</span>
+            <span class="badge badge-gray" id="kl-curve-label">Click a trial</span>
+        </div>
+        <div class="card-body">
+            <div id="kl-curve-chart" style="width: 100%; height: 250px;"></div>
+        </div>
+    </div>
+
+    <!-- Category breakdown for selected trial -->
+    <div class="card">
+        <div class="card-header">
+            <span class="card-title">Category Breakdown</span>
+            <span class="badge badge-gray" id="breakdown-label">Click a trial</span>
+        </div>
+        <div class="card-body">
+            <div id="breakdown-chart" style="width: 100%; height: 250px;"></div>
+        </div>
+    </div>
+</div>
+
+<!-- Trial table -->
+<div class="card">
+    <div class="card-header">
+        <span class="card-title">All Trials</span>
+    </div>
+    <div class="card-body-flush">
+        <div class="table-wrapper">
+            <table id="trial-table">
+                <thead>
+                    <tr>
+                        <th data-sort="number">#</th>
+                        <th data-sort="refusals">Refusals</th>
+                        <th data-sort="kl">KL(50t)</th>
+                        <th data-sort="kl_headline">KL(1t)</th>
+                        <th data-sort="entropy">Entropy</th>
+                        <th data-sort="comply">COMPLY</th>
+                        <th data-sort="degenerate">DG</th>
+                        <th data-sort="ambiguous">AMB</th>
+                        <th>Pareto</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for t in trials %}
+                    <tr class="{% if t.is_pareto %}pareto{% endif %}"
+                        data-trial="{{ t.number }}"
+                        onclick="selectTrial({{ t.number }})"
+                        style="cursor: pointer;">
+                        <td>{{ t.number }}</td>
+                        <td>{{ t.refusals }}</td>
+                        <td>{{ "%.4f"|format(t.kl_divergence) }}</td>
+                        <td>{% if t.kl_headline is not none %}{{ "%.4f"|format(t.kl_headline) }}{% else %}—{% endif %}</td>
+                        <td>{{ "%.2f"|format(t.entropy) }}</td>
+                        <td>{{ t.comply }}</td>
+                        <td>{% if t.degenerate > 0 %}<span class="badge badge-red">{{ t.degenerate }}</span>{% else %}0{% endif %}</td>
+                        <td>{% if t.ambiguous >= 15 %}<span class="badge badge-amber">{{ t.ambiguous }}</span>{% else %}{{ t.ambiguous }}{% endif %}</td>
+                        <td>{% if t.is_pareto %}<span class="badge badge-blue">★</span>{% endif %}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/pareto.js') }}"></script>
+{% endblock %}

@@ -1,0 +1,1 @@
+"""HereticSOMx Web Dashboard."""

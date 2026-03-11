@@ -1,0 +1,36 @@
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+
+# Checkpoints and artifacts
+checkpoints*/
+*.pt
+*.safetensors
+*.bin
+
+# Logs
+*.log
+orchestrator.log
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Environment
+.env
+.venv/
+venv/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Gorgona test outputs
+gorgona_trial_*.txt

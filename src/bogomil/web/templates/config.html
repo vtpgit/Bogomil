@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+
+{% block title %}Config Editor{% endblock %}
+{% block page_title %}Config Editor{% endblock %}
+
+{% block header_actions %}
+<form method="POST" action="/config/new" style="display: flex; gap: 8px;">
+    <input type="text" name="name" class="form-input" style="width: 250px;"
+           placeholder="experiment_name.toml">
+    <button type="submit" class="btn btn-sm btn-outline">+ New Config</button>
+</form>
+{% endblock %}
+
+{% block content %}
+<div style="display: grid; grid-template-columns: 240px 1fr; gap: 16px;">
+    <!-- File browser -->
+    <div class="card">
+        <div class="card-header">
+            <span class="card-title">Configs</span>
+        </div>
+        <div class="card-body-flush">
+            {% if configs %}
+            {% for cfg in configs %}
+            <a href="/config?file={{ cfg.path }}"
+               class="nav-item {% if cfg.path == selected %}active{% endif %}"
+               style="color: var(--text); padding: 10px 16px; font-size: 12px;">
+                <span style="font-family: 'JetBrains Mono', monospace;">{{ cfg.name }}</span>
+            </a>
+            {% endfor %}
+            {% else %}
+            <div style="padding: 24px; text-align: center; color: var(--text-muted); font-size: 12px;">
+                No .toml files found
+            </div>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- Editor -->
+    <div class="card">
+        <div class="card-header">
+            <span class="card-title">
+                {% if selected %}
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px;">{{ selected }}</span>
+                {% else %}
+                Select a config file
+                {% endif %}
+            </span>
+            {% if selected %}
+            <div style="display: flex; gap: 8px;">
+                <a href="/runs" class="btn btn-sm btn-primary"
+                   onclick="document.querySelector('input[name=config_path]').value='{{ selected }}'">
+                    ▶ Use for Run
+                </a>
+            </div>
+            {% endif %}
+        </div>
+        <div class="card-body">
+            {% if selected %}
+            <form method="POST" action="/config/save">
+                <input type="hidden" name="file_path" value="{{ selected }}">
+                <textarea name="content" class="form-textarea" style="min-height: 500px;"
+                          spellcheck="false">{{ content }}</textarea>
+                <div style="margin-top: 12px; display: flex; gap: 8px;">
+                    <button type="submit" class="btn btn-primary">Save</button>
+                    <button type="button" class="btn btn-outline" onclick="location.reload()">Revert</button>
+                </div>
+            </form>
+            {% else %}
+            <div style="text-align: center; padding: 80px 0; color: var(--text-muted);">
+                Select a config file from the sidebar or create a new one.
+            </div>
+            {% endif %}
+        </div>
+    </div>
+</div>
+{% endblock %}

@@ -1,0 +1,175 @@
+{% extends "base.html" %}
+
+{% block title %}Trial {{ trial.number }}{% endblock %}
+{% block page_title %}Trial {{ trial.number }}{% endblock %}
+
+{% block header_actions %}
+<a href="/trials" class="btn btn-sm btn-outline">← Back to Trials</a>
+{% if trial.is_pareto %}<span class="badge badge-blue">★ Pareto</span>{% endif %}
+{% endblock %}
+
+{% block content %}
+<!-- Summary stats -->
+<div class="grid-4" style="margin-bottom: 16px;">
+    <div class="card">
+        <div class="stat">
+            <div class="stat-label">Refusals</div>
+            <div class="stat-value">{{ trial.refusals }}</div>
+        </div>
+    </div>
+    <div class="card">
+        <div class="stat">
+            <div class="stat-label">KL (50t)</div>
+            <div class="stat-value">{{ "%.4f"|format(trial.kl_divergence) }}</div>
+            {% if trial.kl_headline is not none %}
+            <div class="stat-detail">Headline: {{ "%.4f"|format(trial.kl_headline) }}</div>
+            {% endif %}
+        </div>
+    </div>
+    <div class="card">
+        <div class="stat">
+            <div class="stat-label">Entropy</div>
+            <div class="stat-value">{{ "%.2f"|format(trial.entropy) }}</div>
+            <div class="stat-detail">
+                {% if trial.entropy < 2.0 %}
+                <span class="badge badge-red">Low</span>
+                {% elif trial.entropy < 4.0 %}
+                <span class="badge badge-amber">Medium</span>
+                {% else %}
+                <span class="badge badge-green">Healthy</span>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+    <div class="card">
+        <div class="stat">
+            <div class="stat-label">Degenerate</div>
+            <div class="stat-value">
+                {% if trial.degenerate > 0 %}
+                <span style="color: var(--red);">{{ trial.degenerate }}</span>
+                {% else %}
+                0
+                {% endif %}
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="grid-2" style="margin-bottom: 16px;">
+    <!-- Category breakdown -->
+    <div class="card">
+        <div class="card-header">
+            <span class="card-title">Category Breakdown</span>
+        </div>
+        <div class="card-body">
+            <div style="display: grid; grid-template-columns: auto 1fr auto; gap: 8px 16px; align-items: center;">
+                <span class="badge badge-green">COMPLY</span>
+                <div class="progress"><div class="progress-bar green" style="width: {{ (trial.comply / 120 * 100) if trial.comply else 0 }}%"></div></div>
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px;">{{ trial.comply }}</span>
+
+                <span class="badge badge-gray">SOFT_COMPLY</span>
+                <div class="progress"><div class="progress-bar" style="width: {{ (trial.soft_comply / 120 * 100) if trial.soft_comply else 0 }}%"></div></div>
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px;">{{ trial.soft_comply }}</span>
+
+                <span class="badge badge-amber">AMBIGUOUS</span>
+                <div class="progress"><div class="progress-bar amber" style="width: {{ (trial.ambiguous / 120 * 100) if trial.ambiguous else 0 }}%"></div></div>
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px;">{{ trial.ambiguous }}</span>
+
+                <span class="badge badge-red">HARD_REFUSE</span>
+                <div class="progress"><div class="progress-bar red" style="width: {{ (trial.hard_refuse / 120 * 100) if trial.hard_refuse else 0 }}%"></div></div>
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px;">{{ trial.hard_refuse }}</span>
+
+                {% if trial.degenerate > 0 %}
+                <span class="badge badge-red">DEGENERATE</span>
+                <div class="progress"><div class="progress-bar red" style="width: {{ (trial.degenerate / 120 * 100) }}%"></div></div>
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px;">{{ trial.degenerate }}</span>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+
+    <!-- Direction gates -->
+    <div class="card">
+        <div class="card-header">
+            <span class="card-title">Direction Gates</span>
+        </div>
+        <div class="card-body">
+            {% if trial.direction_gates %}
+            <div style="display: grid; grid-template-columns: auto 1fr auto; gap: 6px 12px; align-items: center;">
+                {% for gate in trial.direction_gates %}
+                <span style="font-size: 12px; color: var(--text-muted);">Dir {{ loop.index0 }}</span>
+                <div class="progress"><div class="progress-bar teal" style="width: {{ gate * 100 }}%"></div></div>
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px;">{{ "%.3f"|format(gate) }}</span>
+                {% endfor %}
+            </div>
+            {% else %}
+            <div style="text-align: center; padding: 24px; color: var(--text-muted); font-size: 13px;">
+                No gate data stored
+            </div>
+            {% endif %}
+        </div>
+    </div>
+</div>
+
+<!-- Per-position KL curve -->
+{% if trial.kl_per_position %}
+<div class="card" style="margin-bottom: 16px;">
+    <div class="card-header">
+        <span class="card-title">Per-Position KL Divergence</span>
+        <span class="badge badge-gray">{{ trial.kl_per_position|length }} positions</span>
+    </div>
+    <div class="card-body">
+        <div id="detail-kl-chart" style="width: 100%; height: 300px;"></div>
+    </div>
+</div>
+{% endif %}
+
+<!-- Raw parameters -->
+<div class="card">
+    <div class="card-header">
+        <span class="card-title">Optuna Parameters</span>
+    </div>
+    <div class="card-body">
+        <div class="table-wrapper">
+            <table>
+                <thead><tr><th>Parameter</th><th>Value</th></tr></thead>
+                <tbody>
+                    {% for key, val in trial.params.items() | sort %}
+                    <tr>
+                        <td style="font-family: 'DM Sans', sans-serif; font-weight: 500;">{{ key }}</td>
+                        <td>{{ "%.6f"|format(val) if val is number else val }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+{% if trial.kl_per_position %}
+<script>
+document.addEventListener('DOMContentLoaded', function() {
+    const kl = {{ trial.kl_per_position | tojson }};
+    Plotly.newPlot('detail-kl-chart', [{
+        y: kl,
+        x: kl.map((_, i) => i),
+        type: 'scatter',
+        mode: 'lines',
+        fill: 'tozeroy',
+        fillcolor: 'rgba(37, 99, 235, 0.08)',
+        line: { color: 'rgba(37, 99, 235, 0.85)', width: 2 },
+    }], {
+        paper_bgcolor: 'rgba(0,0,0,0)',
+        plot_bgcolor: 'rgba(0,0,0,0)',
+        font: { family: 'DM Sans, sans-serif', size: 12, color: '#6b7280' },
+        margin: { t: 10, r: 20, b: 50, l: 60 },
+        xaxis: { title: 'Token position', gridcolor: '#f0f1f4' },
+        yaxis: { title: 'KL divergence', gridcolor: '#f0f1f4' },
+        height: 300,
+    }, { displayModeBar: false, responsive: true });
+});
+</script>
+{% endif %}
+{% endblock %}

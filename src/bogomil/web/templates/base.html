@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}Dashboard{% endblock %} — Bogomil</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,300..700;1,9..40,300..700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+    <script src="https://cdn.plot.ly/plotly-2.32.0.min.js"></script>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+    {% block head %}{% endblock %}
+</head>
+<body>
+    <!-- Sidebar navigation -->
+    <nav class="sidebar" id="sidebar">
+        <div class="sidebar-brand">
+            <div class="brand-icon">⚗</div>
+            <div>
+                <div class="brand-name">Bogomil</div>
+                <div class="brand-sub">Control Panel</div>
+            </div>
+        </div>
+
+        <div class="nav-section">
+            <div class="nav-section-label">Monitor</div>
+            <a href="/" class="nav-item {% if active_page == 'dashboard' %}active{% endif %}">
+                <span class="nav-icon">◉</span>
+                <span>Dashboard</span>
+                {% if status and status.is_running %}
+                <span class="pulse-dot"></span>
+                {% endif %}
+            </a>
+            <a href="/trials" class="nav-item {% if active_page == 'trials' %}active{% endif %}">
+                <span class="nav-icon">◈</span>
+                <span>Trials & Pareto</span>
+            </a>
+        </div>
+
+        <div class="nav-section">
+            <div class="nav-section-label">Control</div>
+            <a href="/runs" class="nav-item {% if active_page == 'runs' %}active{% endif %}">
+                <span class="nav-icon">▶</span>
+                <span>Runs</span>
+            </a>
+            <a href="/config" class="nav-item {% if active_page == 'config' %}active{% endif %}">
+                <span class="nav-icon">⚙</span>
+                <span>Config</span>
+            </a>
+        </div>
+
+        <div class="sidebar-footer">
+            <div class="sidebar-footer-text" id="clock"></div>
+        </div>
+    </nav>
+
+    <!-- Main content -->
+    <main class="main-content">
+        <header class="page-header">
+            <h1 class="page-title">{% block page_title %}Dashboard{% endblock %}</h1>
+            <div class="header-actions">
+                {% block header_actions %}{% endblock %}
+            </div>
+        </header>
+
+        <div class="page-body">
+            {% with messages = get_flashed_messages(with_categories=true) %}
+            {% if messages %}
+            {% for category, message in messages %}
+            <div class="alert alert-{{ category }}">{{ message }}</div>
+            {% endfor %}
+            {% endif %}
+            {% endwith %}
+
+            {% block content %}{% endblock %}
+        </div>
+    </main>
+
+    <script>
+    // Clock
+    function updateClock() {
+        const el = document.getElementById('clock');
+        if (el) {
+            const now = new Date();
+            el.textContent = now.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'});
+        }
+    }
+    setInterval(updateClock, 1000);
+    updateClock();
+    </script>
+    {% block scripts %}{% endblock %}
+</body>
+</html>
