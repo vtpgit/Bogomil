@@ -257,15 +257,24 @@ Examples:
     # ── Phase 0 ───────────────────────────────────────────────────────
     engine.run_phase0(coordinator_gpu=gpus[0])
 
-    # ── Phase A ───────────────────────────────────────────────────────
-    phase_a_result = engine.run_phase_a(n_trials_per_gpu=random_trials_per_gpu)
-
-    # ── Phase B (optional) ────────────────────────────────────────────
-    if not skip_tpe:
-        round_results = engine.run_phase_b(
-            n_trials=tpe_trials,
-            tpe_gpu=tpe_gpu,
-        )
+    # ── Phase A/B or Wave ─────────────────────────────────────────────
+    if settings.wave_mode:
+        # Wave coordinate descent — per-layer sequential optimization
+        print("[bold cyan]Wave mode enabled[/] — per-layer coordinate descent")
+        print(f"  Target layers: {settings.wave_target_layers or 'auto-detect'}")
+        print(f"  Trials/layer: {settings.wave_trials_per_layer}")
+        print(f"  Cycles: {settings.wave_cycles}")
+        print(f"  Probe size: {settings.wave_probe_size} prompts")
+        print()
+        wave_state = engine.run_wave(target_layers=settings.wave_target_layers)
+    else:
+        # Standard chainsaw — parallel random + TPE
+        phase_a_result = engine.run_phase_a(n_trials_per_gpu=random_trials_per_gpu)
+        if not skip_tpe:
+            round_results = engine.run_phase_b(
+                n_trials=tpe_trials,
+                tpe_gpu=tpe_gpu,
+            )
 
     # ── Results ───────────────────────────────────────────────────────
     total_elapsed = time.perf_counter() - total_start

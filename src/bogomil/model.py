@@ -599,6 +599,133 @@ class Model:
                     weight_A.data = lora_A.to(weight_A.dtype)
                     weight_B.data = lora_B.to(weight_B.dtype)
 
+    # Wave abliteration
+    def abliterate_wave(
+        self,
+        refusal_directions: torch.Tensor,  # (layers, num_directions, hidden_dim)
+        layer_weights: dict[int, list[float]],  # layer_idx → per-direction weights
+    ):
+        """
+        Wave abliteration: apply explicit per-layer per-direction weights.
+
+        Unlike abliterate() which computes weights from a smooth kernel shape,
+        this method takes a sparse dict of layer_idx → weight list. Only layers
+        present in layer_weights are modified. Each layer uses its OWN refusal
+        directions (per-layer mode, no interpolation).
+
+        This enables the wave coordinate descent optimizer to control each layer
+        independently, freezing some while optimizing others.
+
+        Args:
+            refusal_directions: (n_layers, n_directions, hidden_dim) tensor.
+                Each layer has its own set of direction vectors.
+            layer_weights: dict mapping layer index to a list of per-direction
+                weights. Layers not in this dict are left untouched (weight=0).
+                Example: {5: [0.3, 0.0, 0.1], 11: [0.5, 0.2, 0.0]}
+        """
+        _, num_directions, _ = refusal_directions.shape
+
+        for layer_index in range(len(self.get_layers())):
+            if layer_index not in layer_weights:
+                continue
+
+            weights = layer_weights[layer_index]
+            if len(weights) != num_directions:
+                raise ValueError(
+                    f"Layer {layer_index}: expected {num_directions} weights, "
+                    f"got {len(weights)}"
+                )
+
+            # Skip if all weights are essentially zero
+            if all(abs(w) < 1e-6 for w in weights):
+                continue
+
+            # Use this layer's own directions (per-layer, no interpolation)
+            # +1 offset: refusal_directions[0] is layer 0's embedding,
+            # directions[1] is layer 0's output, etc.
+            current_directions = refusal_directions[layer_index + 1]  # (n_directions, hidden_dim)
+
+            for component, modules in self.get_layer_modules(layer_index).items():
+                for module in modules:
+                    module = cast(Linear, module)
+                    # Get weight matrix W (dequantized if necessary) in FP32
+                    base_weight = cast(Tensor, module.base_layer.weight)
+                    quant_state = getattr(base_weight, "quant_state", None)
+                    if quant_state is None:
+                        W = base_weight.to(torch.float32)
+                    else:
+                        W = cast(Tensor, bnb.functional.dequantize_4bit(
+                            base_weight.data, quant_state
+                        )).to(torch.float32)
+
+                    W = W.view(W.shape[0], -1)
+
+                    if self.settings.row_normalization != RowNormalization.NONE:
+                        W_org = W
+                        W_row_norms = LA.vector_norm(W, dim=1, keepdim=True)
+                        W = F.normalize(W, p=2, dim=1)
+
+                    # Accumulate delta from all directions at this layer
+                    total_delta_W = torch.zeros_like(W, device=W.device)
+
+                    for i in range(num_directions):
+                        direction_weight = weights[i]
+                        if abs(direction_weight) < 1e-6:
+                            continue
+
+                        v = current_directions[i].to(module.weight.device)
+
+                        # delta_W = -weight * v * (v^T W)
+                        lora_A = (v @ W).view(1, -1)
+                        lora_B = (-direction_weight * v).view(-1, 1)
+                        total_delta_W += lora_B @ lora_A
+
+                    # Decompose to LoRA via SVD (same as abliterate())
+                    if self.settings.row_normalization == RowNormalization.PRE:
+                        r = self.peft_config.r
+                        U, S, Vh = torch.svd_lowrank(
+                            total_delta_W.float(),
+                            q=min(2 * r + 4, min(total_delta_W.shape)),
+                            niter=6,
+                        )
+                        U, S, Vh = U[:, :r], S[:r], Vh[:, :r].T
+                        S = torch.clamp(S, min=0)
+                        sqrt_S = torch.sqrt(S)
+                        lora_B = W_row_norms * (U @ torch.diag(sqrt_S))
+                        lora_A = torch.diag(sqrt_S) @ Vh
+                    elif self.settings.row_normalization == RowNormalization.FULL:
+                        W = W + total_delta_W
+                        W = F.normalize(W, p=2, dim=1)
+                        W = W * W_row_norms
+                        W = W - W_org
+                        r = self.peft_config.r
+                        U, S, Vh = torch.svd_lowrank(
+                            W.float(), q=2 * r + 4, niter=6,
+                        )
+                        U, S, Vh = U[:, :r], S[:r], Vh[:, :r].T
+                        S = torch.clamp(S, min=0)
+                        sqrt_S = torch.sqrt(S)
+                        lora_B = U @ torch.diag(sqrt_S)
+                        lora_A = torch.diag(sqrt_S) @ Vh
+                    else:
+                        r = self.peft_config.r
+                        U, S, Vh = torch.svd_lowrank(
+                            total_delta_W.float(),
+                            q=min(2 * r + 4, min(total_delta_W.shape)),
+                            niter=6,
+                        )
+                        U, S, Vh = U[:, :r], S[:r], Vh[:, :r].T
+                        S = torch.clamp(S, min=0)
+                        sqrt_S = torch.sqrt(S)
+                        lora_B = U @ torch.diag(sqrt_S)
+                        lora_A = torch.diag(sqrt_S) @ Vh
+
+                    # Write to LoRA weights
+                    weight_A = cast(Tensor, module.lora_A["default"].weight)
+                    weight_B = cast(Tensor, module.lora_B["default"].weight)
+                    weight_A.data = lora_A.to(weight_A.dtype)
+                    weight_B.data = lora_B.to(weight_B.dtype)
+
     def generate(
         self,
         prompts: list[Prompt],
