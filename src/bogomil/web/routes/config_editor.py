@@ -19,7 +19,7 @@ def index():
     content = ""
     if selected:
         try:
-            content = Path(selected).read_text()
+            content = Path(selected).read_text(encoding="utf-8")
         except OSError:
             flash(f"Cannot read: {selected}", "error")
 
@@ -44,7 +44,7 @@ def save():
     path = Path(file_path)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
+        path.write_text(content, encoding="utf-8")
         flash(f"Saved: {file_path}", "success")
     except OSError as e:
         flash(f"Save failed: {e}", "error")

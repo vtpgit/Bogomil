@@ -55,6 +55,8 @@ def create_app(checkpoint_dir: str | None = None) -> Flask:
     app.register_blueprint(trials_bp, url_prefix="/trials")
     app.register_blueprint(config_bp, url_prefix="/config")
     app.register_blueprint(sse_bp, url_prefix="/sse")
+    
+    app.config["SECRET_KEY"] = "bogomil-dev-key"
 
     return app
 
