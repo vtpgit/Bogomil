@@ -327,13 +327,13 @@ def run():
         os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 
     # ASCII banner — Bogomil
-    print(f"[cyan]█▀▄░█▀█░█▀▀░█▀█░█▄▄▀░█░█░░[/]  v{version('bogomil')}")
-    print("[cyan]█▀▄░█░█░█░█░█░█░█░█░░█░█░░[/]  RLHF Alignment Analysis")
+    print(f"[cyan]BOGOMIL[/]  v{version('bogomil')}")
+    print("[cyan]-------[/]  Crypto-RLHF Alignment Analysis")
     print(
-        "[cyan]▀▀░░▀▀▀░▀▀▀░▀▀▀░▀░▀▀░▀░▀▀▀[/]  [blue underline]https://github.com/vtpgit/bogomil[/]"
+        "[blue underline]https://github.com/vtpgit/bogomil[/]"
     )
     print(
-        "[dim]  Based on Heretic by P.E. Weidmann (https://github.com/p-e-w/heretic)[/]"
+        "[dim]  Built on the bones of Heretic by P.E. Weidmann (https://github.com/p-e-w/heretic)[/]"
     )
     print()
 

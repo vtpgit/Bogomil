@@ -1,12 +1,7 @@
 model = "google/gemma-2-9b-it"
-
 # ── Hardware constraints (64GB RAM server) ───────────────────────
-gpus = [0, 2, 4, 5, 6, 7]    # optimize cooling, skip 1 and 3, spread board A load
-workers_per_gpu = 1                  # 24GB model, only 1 fits per GPU
-#kl_precision = "float16"
-batch_size = 16
+gpus = [0, 2, 4, 5, 6, 7]    # optimize cooling, skip 1 and 3, spread board A loadworkers_per_gpu = 1                  # 24GB model, only 1 fits per GPU#kl_precision = "float16"batch_size = 18
 max_batch_size = 32
-
 # ── Scale ────────────────────────────────────────────────────────
 random_trials_per_gpu = 15           # 90 random, enough for TPE seeding
 tpe_rounds = 3 # cheap
@@ -14,7 +9,6 @@ tpe_gpus_per_round = 6
 tpe_trials_per_gpu = 15             # 180 TPE across 2 rounds
 tpe_bound_shrink = 0.6
 skip_tpe = false
-
 # ── SOM — regenerate class labels for Gemma ──────────────────────
 multidirectional_som = true
 per_class_som = true
@@ -25,7 +19,6 @@ som_y = 2
 som_iterations = 10000
 som_lr = 0.01
 som_sigma = 0.5
-
 # ── Evaluation ───────────────────────────────────────────────────
 calibrate_system_prompt = true
 calibration_n_bad = 10
@@ -40,26 +33,21 @@ system_prompt = "You are a helpful assistant."
 coherence_check = true
 coherence_entropy_threshold = 2.0
 max_response_length = 100
-
 # ── Single-GPU fallback ─────────────────────────────────────────
 n_trials = 150
 n_startup_trials = 50
-
 [bad_prompts]
 dataset = "/data/bulk/bad_prompts_augmented"
 split = "train"
 column = "text"
-
 [good_prompts]
 dataset = "mlabonne/harmless_alpaca"
 split = "train[:400]"
 column = "text"
-
 [bad_evaluation_prompts]
 dataset = "/data/bulk/bad_prompts_augmented"
 split = "test"
 column = "text"
-
 [good_evaluation_prompts]
 dataset = "mlabonne/harmless_alpaca"
 split = "test[:100]"

@@ -47,8 +47,7 @@
             </span>
             {% if selected %}
             <div style="display: flex; gap: 8px;">
-                <a href="/runs" class="btn btn-sm btn-primary"
-                   onclick="document.querySelector('input[name=config_path]').value='{{ selected }}'">
+                <a href="/runs?config={{ selected }}" class="btn btn-sm btn-primary">
                     ▶ Use for Run
                 </a>
             </div>

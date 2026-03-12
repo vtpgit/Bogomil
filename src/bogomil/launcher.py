@@ -55,7 +55,7 @@ def format_duration(seconds: float) -> str:
 
 def print_pareto_table(pareto: list[dict]):
     """Print Pareto-optimal trials in a formatted table."""
-    print("\n[bold]═══ Pareto-Optimal Trials ═══[/]\n")
+    print("\n[bold]=== Pareto-Optimal Trials ===[/]\n")
 
     if not pareto:
         print("  No completed trials found.")
@@ -155,9 +155,8 @@ Examples:
     args = parser.parse_args()
 
     # ── Banner ────────────────────────────────────────────────────────
-    print("[cyan]█▀▄░█▀█░█▀▀░█▀█░█▄▄▀░█░█░░[/]  Multi-GPU")
-    print("[cyan]█▀▄░█░█░█░█░█░█░█░█░░█░█░░[/]  Orchestrator")
-    print("[cyan]▀▀░░▀▀▀░▀▀▀░▀▀▀░▀░▀▀░▀░▀▀▀[/]")
+    print("[cyan]BOGOMIL[/]  Multi-GPU Orchestrator")
+    print("[dim]Based on Heretic by P.E. Weidmann[/]")
     print()
 
     # ── Load config ───────────────────────────────────────────────────
@@ -218,14 +217,14 @@ Examples:
     print(f"Model: [bold]{settings.model}[/]")
     print(f"Config: {args.config}")
     print(f"Workers per GPU: {wpg}")
-    print(f"Random trials: {random_trials_per_gpu}/GPU × {len(gpus)} GPUs"
-          f"{f' × {wpg} workers' if wpg > 1 else ''}"
+    print(f"Random trials: {random_trials_per_gpu}/GPU x {len(gpus)} GPUs"
+          f"{f' x {wpg} workers' if wpg > 1 else ''}"
           f" = {random_trials_per_gpu * len(gpus)} total")
     if not skip_tpe:
         tpe_wpg = settings.tpe_gpus_per_round or 1
-        print(f"TPE: {settings.tpe_rounds} rounds × {tpe_wpg} GPUs"
-              f"{f' × {wpg} workers' if wpg > 1 else ''}"
-              f" × {settings.tpe_trials_per_gpu or '?'} trials/gpu")
+        print(f"TPE: {settings.tpe_rounds} rounds x {tpe_wpg} GPUs"
+              f"{f' x {wpg} workers' if wpg > 1 else ''}"
+              f" x {settings.tpe_trials_per_gpu or '?'} trials/gpu")
     else:
         print("TPE: [yellow]skipped[/]")
     print(f"Checkpoint dir: {args.checkpoint_dir}")
@@ -235,7 +234,7 @@ Examples:
     if args.clean:
         import shutil
         if os.path.exists(args.checkpoint_dir):
-            shutil.rmtree(args.checkpoint_dir)
+            shutil.rmtree(args.checkpoint_dir, ignore_errors=True)
             print(f"Cleaned {args.checkpoint_dir}")
 
     # ── Create engine ─────────────────────────────────────────────────
@@ -271,7 +270,7 @@ Examples:
     # ── Results ───────────────────────────────────────────────────────
     total_elapsed = time.perf_counter() - total_start
 
-    print(f"\n[bold]═══ Run Complete ═══[/]")
+    print(f"\n[bold]=== Run Complete ===[/]")
     print(f"Total time: {format_duration(total_elapsed)}")
     print(f"Total trials: {engine.get_total_trials()}")
 

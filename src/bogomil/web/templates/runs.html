@@ -24,8 +24,8 @@
                 <div class="form-group">
                     <label class="form-label">Config File Path</label>
                     <input type="text" name="config_path" class="form-input"
-                           placeholder="experiments/qwen7b/exp8_multigpu.toml"
-                           value="{{ current_run.config_path if current_run else '' }}">
+                           placeholder="configs/qwen2.5-1.5b-rtx5050.toml"
+                           value="{{ request.args.get('config', current_run.config_path if current_run else '') }}">
                 </div>
                 <div class="form-group" style="display: flex; align-items: center; gap: 8px;">
                     <input type="checkbox" name="clean" id="clean-checkbox">

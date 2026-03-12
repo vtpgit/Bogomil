@@ -76,20 +76,32 @@ class RunManager:
             cmd = [
                 "python", "-m", "bogomil.launcher",
                 "--config", str(config),
-                "--checkpoints", str(checkpoint_dir),
+                "--checkpoint-dir", str(checkpoint_dir),
             ]
             if clean:
                 cmd.append("--clean")
 
             try:
-                log_file = open(self._log_path, "w")
-                process = subprocess.Popen(
-                    cmd,
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
-                    env={**os.environ, "PYTHONUNBUFFERED": "1"},
-                    preexec_fn=os.setsid,  # new process group for clean kill
-                )
+                log_file = open(self._log_path, "w", encoding="utf-8")
+
+                # Platform-specific subprocess options
+                kwargs = {
+                    "stdout": log_file,
+                    "stderr": subprocess.STDOUT,
+                    "env": {
+                        **os.environ,
+                        "PYTHONUNBUFFERED": "1",
+                        "PYTHONIOENCODING": "utf-8",
+                    },
+                }
+                if os.name == "nt":
+                    # Windows: CREATE_NEW_PROCESS_GROUP for clean termination
+                    kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+                else:
+                    # Linux/macOS: new process group via setsid
+                    kwargs["preexec_fn"] = os.setsid
+
+                process = subprocess.Popen(cmd, **kwargs)
                 self._current_run = RunInfo(
                     pid=process.pid,
                     config_path=str(config),
@@ -108,14 +120,21 @@ class RunManager:
 
             pid = self._current_run.pid
             try:
-                # Send SIGTERM to the process group (kills workers too)
-                os.killpg(os.getpgid(pid), signal.SIGTERM)
+                # Graceful termination
+                if os.name == "nt":
+                    self._current_run.process.terminate()
+                else:
+                    os.killpg(os.getpgid(pid), signal.SIGTERM)
+
                 # Wait up to 30s for graceful shutdown
                 self._current_run.process.wait(timeout=30)
                 return True, f"Stopped PID {pid}"
             except subprocess.TimeoutExpired:
                 # Force kill
-                os.killpg(os.getpgid(pid), signal.SIGKILL)
+                if os.name == "nt":
+                    self._current_run.process.kill()
+                else:
+                    os.killpg(os.getpgid(pid), signal.SIGKILL)
                 return True, f"Force-killed PID {pid}"
             except Exception as e:
                 return False, f"Failed to stop: {e}"
@@ -125,7 +144,7 @@ class RunManager:
         if self._log_path is None or not self._log_path.exists():
             return ""
         try:
-            text = self._log_path.read_text()
+            text = self._log_path.read_text(encoding="utf-8", errors="replace")
             log_lines = text.split("\n")
             return "\n".join(log_lines[-lines:])
         except OSError:

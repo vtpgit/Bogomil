@@ -35,7 +35,7 @@ def index():
 @config_bp.route("/save", methods=["POST"])
 def save():
     file_path = request.form.get("file_path", "").strip()
-    content = request.form.get("content", "")
+    content = request.form.get("content", "").replace("\r\n", "\n")
 
     if not file_path:
         flash("File path is required", "error")
@@ -73,7 +73,6 @@ def new():
         flash(f"Create failed: {e}", "error")
 
     return redirect(url_for("config.index", file=str(path)))
-
 
 def _find_configs(base_dir: Path) -> list[dict]:
     """Find all .toml files under the experiments directory."""
