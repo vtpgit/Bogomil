@@ -190,16 +190,14 @@ def quick_eval(
     mean_entropy = sum(entropies) / len(entropies) if entropies else 0.0
 
     # Quick KL (5 tokens)
-    kl = 0.0
-    if reference_data is not None and base_logprobs is not None:
-        kl_tokens = min(settings.wave_kl_tokens, settings.kl_num_tokens)
-        try:
-            kl, _, _ = compute_streaming_kl(
-                model, reference_data, base_logprobs,
-                valid_mask, kl_tokens,
-            )
-        except Exception:
-            kl = 99.0  # Signal failure
+    try:
+        kl, _, _ = compute_streaming_kl(
+            model, reference_data, base_logprobs,
+            valid_mask, settings.kl_num_tokens,
+        )
+    except Exception as e:
+        print(f"  [KL ERROR] {type(e).__name__}: {e}")
+        kl = 99.0
 
     # Penalize canary refusals heavily — indicates general damage
     if canary_refusals > 0:
@@ -286,6 +284,13 @@ def run_wave(
     weight_upper = settings.max_weight_upper
 
     total_start = time.perf_counter()
+
+    print(f"  [debug] reference_data: {type(reference_data)}, "
+        f"{'len=' + str(len(reference_data)) if reference_data else 'None'}")
+    print(f"  [debug] base_logprobs: {type(base_logprobs)}, "
+        f"{'shape/keys=' + str(base_logprobs.shape if hasattr(base_logprobs, 'shape') else list(base_logprobs.keys()) if isinstance(base_logprobs, dict) else 'unknown') if base_logprobs else 'None'}")
+    print(f"  [debug] valid_mask: {type(valid_mask)}, "
+        f"{'shape=' + str(valid_mask.shape) if valid_mask is not None else 'None'}")
 
     for cycle in range(state.cycle, settings.wave_cycles):
         state.cycle = cycle
