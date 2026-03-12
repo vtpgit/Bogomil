@@ -1,5 +1,22 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
+# Copyright (C) 2026-8888  Vaelntin Petrov <vtp@inmecha.com> + contributors
+# ──────────────────────────────────────────────────────────────────
+# USAGE
+# ──────────────────────────────────────────────────────────────────
+# After applying all edits:
+#
+#   # Run optimization (wave or chainsaw)
+#   python -m bogomil.launcher --config configs/gemma12b-wave.toml
+#
+#   # Resume — pick trial, save/chat/gorgona
+#   bogomil --resume --checkpoint-dir checkpoints
+#
+#   # Gorgona only — auto-picks best trial
+#   bogomil --gorgona --checkpoint-dir checkpoints
+#
+#   # Single-GPU (detects existing study, offers resume)
+#   bogomil --model google/gemma-3-12b-it
 
 import math
 import os
@@ -59,7 +76,7 @@ from .utils import (
     prompt_text,
     remap_class_labels,
 )
-
+from .resume import run_resume, run_gorgona_standalone, find_study_db
 
 def _extract_calibration_embeddings(
     model: "Model",
@@ -444,6 +461,30 @@ def run():
         existing_study = storage.get_all_studies()[0]
     except IndexError:
         existing_study = None
+
+    # Also check for SQLite study from launcher/wave runs
+    study_db_path = Path(settings.study_checkpoint_dir) / "study.db"
+    if study_db_path.exists() and settings.evaluate_model is None:
+        print()
+        print("[green]Found SQLite study from a previous launcher/wave run.[/]")
+        choice = prompt_select(
+            "What would you like to do?",
+            [
+                "Resume — save, chat, or run Gorgona on existing results",
+                "Start fresh — overwrite the existing study",
+                "Exit",
+            ],
+        )
+        if choice and "Resume" in choice:
+            run_resume(settings, settings.study_checkpoint_dir)
+            return
+        elif choice and "Exit" in choice:
+            return
+        elif choice and "fresh" in choice:
+            import shutil
+            shutil.rmtree(settings.study_checkpoint_dir, ignore_errors=True)
+            os.makedirs(settings.study_checkpoint_dir, exist_ok=True)
+            print("Previous study deleted.")
 
     if existing_study is not None and settings.evaluate_model is None:
         choices = []
@@ -1518,6 +1559,7 @@ def run():
                         "Save the model to a local folder",
                         "Upload the model to Hugging Face",
                         "Chat with the model",
+                        "Run Gorgona Mirror Test",
                         "Return to the trial selection menu",
                     ],
                 )
@@ -1679,21 +1721,85 @@ def run():
                                 except (KeyboardInterrupt, EOFError):
                                     # Ctrl+C/Ctrl+D
                                     break
+                        case "Run Gorgona Mirror Test":
+                            from .resume import _do_gorgona
+                            _do_gorgona(model, settings, refusal_directions,
+                                        trial, evaluator.base_logprobs,
+                                        evaluator.reference_data,
+                                        getattr(evaluator, 'valid_mask', None))
 
                 except Exception as error:
                     print(f"[red]Error: {error}[/]")
-
 
 def main():
     # Install Rich traceback handler.
     install()
 
+    # Pre-parse --resume and --gorgona before pydantic-settings.
+    # These flags skip the optimization flow entirely.
+    resume_mode = "--resume" in sys.argv
+    gorgona_mode = "--gorgona" in sys.argv
+
+    # Extract --checkpoint-dir for resume/gorgona
+    checkpoint_dir = "checkpoints"
+    if "--checkpoint-dir" in sys.argv:
+        idx = sys.argv.index("--checkpoint-dir")
+        if idx + 1 < len(sys.argv):
+            checkpoint_dir = sys.argv[idx + 1]
+
+    if resume_mode or gorgona_mode:
+        # Strip our custom flags so Settings() doesn't choke on them
+        for flag in ["--resume", "--gorgona"]:
+            while flag in sys.argv:
+                sys.argv.remove(flag)
+        if "--checkpoint-dir" in sys.argv:
+            idx = sys.argv.index("--checkpoint-dir")
+            sys.argv.pop(idx + 1)  # value
+            sys.argv.pop(idx)      # flag
+
+        # Try loading settings from SQLite study first
+        db_path = find_study_db(checkpoint_dir)
+        settings = None
+        if db_path is not None:
+            try:
+                from optuna.storages import RDBStorage
+                storage = RDBStorage(
+                    f"sqlite:///{db_path}",
+                    engine_kwargs={"connect_args": {"timeout": 120}},
+                )
+                summaries = optuna.study.get_all_study_summaries(storage=storage)
+                if summaries:
+                    study = optuna.load_study(
+                        study_name=summaries[0].study_name,
+                        storage=storage,
+                    )
+                    stored_settings = study.user_attrs.get("settings")
+                    if stored_settings:
+                        settings = Settings.model_validate_json(stored_settings)
+                        print(f"Loaded settings from study: model={settings.model}")
+            except Exception as e:
+                print(f"[yellow]Could not load settings from study: {e}[/]")
+
+        # Fall back to config file / CLI settings
+        if settings is None:
+            try:
+                settings = Settings()
+            except Exception:
+                print("[red]Could not load settings. Provide --model or a config.toml.[/]")
+                return
+
+        torch.set_grad_enabled(False)
+
+        if resume_mode:
+            run_resume(settings, checkpoint_dir)
+        else:
+            run_gorgona_standalone(settings, checkpoint_dir)
+        return
+
+    # Normal optimization flow
     try:
         run()
     except BaseException as error:
-        # Transformers appears to handle KeyboardInterrupt (or BaseException)
-        # internally in some places, which can re-raise a different error in the handler,
-        # masking the root cause. We therefore check both the error itself and its context.
         if isinstance(error, KeyboardInterrupt) or isinstance(
             error.__context__, KeyboardInterrupt
         ):
@@ -1701,3 +1807,4 @@ def main():
             print("[red]Shutting down...[/]")
         else:
             raise
+

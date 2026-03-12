@@ -375,23 +375,27 @@ class Settings(BaseSettings):
         ),
     )
 
-    # ── Multi-GPU Orchestration ─────────────────────────────────────
+    # Multi-GPU Orchestration
     # Configuration for the multi-GPU launcher (bogomil.launcher).
     # These fields are ignored by the single-GPU bogomil CLI.
 
-    # Wave optimizer — per-layer coordinate descent
+    ###################################################
+    # Wave optimizer — per-layer coordinate descent (F36)
     wave_mode: bool = False
-    wave_target_layers: list[int] | None = None  # None = auto-detect global/full-attention layers
-    wave_trials_per_layer: int = 10
-    wave_cycles: int = 3
-    wave_probe_size: int = 12           # prompts per trial (n-2 bad + 2 canary)
-    wave_probe_max_tokens: int = 30     # short generation for probe (refusal detected in 7 tokens)
-    wave_kl_tokens: int = 5             # quick KL for probe (full KL at cycle end)
+    wave_target_layers: list[int] | None = None       # None = auto-detect global/full-attention layers
+    wave_trials_per_layer: int = 10                   # total trials per layer step (distributed across GPUs)
+    wave_max_cycles: int = 5                          # hard cycle limit
+    wave_min_cycles: int = 2                          # don't check convergence before this
+    wave_convergence_threshold: float = 0.05          # stop if both R and KL improve < 5%
+    wave_probe_size: int = 12                         # prompts per trial (n-2 bad + 2 canary)
+    wave_probe_max_tokens: int = 30                   # short generation for probe
+    wave_kl_tokens: int = 5                           # unused — KL always uses kl_num_tokens for shape compat
 
     # Exploration bounds — model-family-dependent
     max_weight_lower: float = 0.8
     max_weight_upper: float = 1.5
     min_weight_upper: float = 1.0
+    ###################################################
 
     gpus: list[int] | None = Field(
         default=None,

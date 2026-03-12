@@ -30,7 +30,7 @@ from .continuous_evaluator import ContinuousEvaluator
 from .evaluator import Evaluator
 from .utils import Prompt, load_prompts, print
 from .worker import worker_main
-
+from .wave_optimizer import run_wave as _run_wave, detect_global_layers
 
 @dataclass
 class PhaseResult:
@@ -427,6 +427,8 @@ class OrchestrationEngine:
             load_if_exists=True,
         )
         print(f"* Optuna study created: {self.study_name}")
+
+        study.set_user_attr("settings", self.settings.model_dump_json())
 
         # Save initial parameter bounds for workers and between-round tightening
         last_layer_index = refusal_directions.shape[0] - 1  # layers dimension
@@ -859,78 +861,55 @@ class OrchestrationEngine:
         Phase 0 must have completed first (directions, reference data, etc.).
         This replaces Phase A + Phase B when wave_mode is enabled.
 
+        Spawns persistent workers on all configured GPUs.
+        Results are written to the main Optuna study in SQLite.
+
         Args:
             target_layers: explicit layer indices, or None for auto-detect
         """
-        from .wave_optimizer import run_wave, detect_global_layers
-
-        # Load artifacts
-        directions = torch.load(
-            str(self.artifact_dir / "directions.pt"),
-            map_location="cpu", weights_only=True,
-        )
-
-        reference_data = None
-        ref_path = self.artifact_dir / "reference_data.pt"
-        if ref_path.exists():
-            reference_data = torch.load(str(ref_path), map_location="cpu",
-                                         weights_only=False)
-
-        base_logprobs = None
-        bl_path = self.artifact_dir / "base_logprobs.pt"
-        if bl_path.exists():
-            base_logprobs = torch.load(str(bl_path), map_location="cpu",
-                                        weights_only=False)
-
-        valid_mask = None
-        vm_path = self.artifact_dir / "valid_mask.pt"
-        if vm_path.exists():
-            valid_mask = torch.load(str(vm_path), map_location="cpu",
-                                     weights_only=True)
-
-        # Load model on first GPU
-        gpu = self.gpus[0]
-        self.settings.device_map = f"cuda:{gpu}"
-        from .model import Model
-        model = Model(self.settings)
+        from .wave_optimizer import run_wave as _run_wave_fn, detect_global_layers
 
         # Auto-detect global layers if not specified
         if target_layers is None:
             target_layers = self.settings.wave_target_layers
+
         if target_layers is None:
-            target_layers = detect_global_layers(model)
+            # Need to peek at model config without loading full model
+            from transformers import AutoConfig
+            config = AutoConfig.from_pretrained(
+                self.settings.model,
+                trust_remote_code=self.settings.trust_remote_code,
+            )
+            n_layers = getattr(config, 'num_hidden_layers',
+                              getattr(getattr(config, 'text_config', config),
+                                      'num_hidden_layers', 28))
+            target_layers = detect_global_layers(n_layers, config)
             print(f"Auto-detected {len(target_layers)} target layers: {target_layers}")
 
         # Load prompts
-        from .utils import load_prompts
         bad_prompts = load_prompts(self.settings, self.settings.bad_evaluation_prompts)
         good_prompts = load_prompts(self.settings, self.settings.good_evaluation_prompts)
 
-        # Move directions to GPU
-        directions = directions.to(f"cuda:{gpu}")
+        # Status update
+        self.status.current_phase = "wave"
+        self._write_status_file()
 
         # Run the wave
-        state = run_wave(
-            model=model,
+        result = _run_wave_fn(
             settings=self.settings,
-            refusal_directions=directions,
+            gpus=self.gpus,
+            artifact_dir=self.artifact_dir,
+            db_url=self.db_url,
+            study_name=self.study_name,
             target_layers=target_layers,
             bad_prompts=bad_prompts,
             good_prompts=good_prompts,
-            reference_data=reference_data,
-            base_logprobs=base_logprobs,
-            valid_mask=valid_mask,
-            checkpoint_dir=self.checkpoint_dir,
-            status_queue=None,
         )
 
-        # Save final wave state as artifact
-        import json
-        wave_result_path = self.artifact_dir / "wave_result.json"
-        state.save(wave_result_path)
-        print(f"Wave result saved to {wave_result_path}")
+        self.status.current_phase = "wave_complete"
+        self._write_status_file()
 
-        return state
+        return result
 
     def _tighten_bounds_from_pareto(self, shrink: float):
         """

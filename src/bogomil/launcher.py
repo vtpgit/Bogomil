@@ -259,16 +259,18 @@ Examples:
 
     # ── Phase A/B or Wave ─────────────────────────────────────────────
     if settings.wave_mode:
-        # Wave coordinate descent — per-layer sequential optimization
-        print("[bold cyan]Wave mode enabled[/] — per-layer coordinate descent")
+        print()
+        print("[bold cyan]Wave mode enabled[/] -- per-layer coordinate descent")
         print(f"  Target layers: {settings.wave_target_layers or 'auto-detect'}")
         print(f"  Trials/layer: {settings.wave_trials_per_layer}")
-        print(f"  Cycles: {settings.wave_cycles}")
+        print(f"  Max cycles: {settings.wave_max_cycles}")
+        print(f"  Min cycles: {settings.wave_min_cycles}")
+        print(f"  Convergence: {settings.wave_convergence_threshold*100:.0f}%")
         print(f"  Probe size: {settings.wave_probe_size} prompts")
+        print(f"  GPUs: {len(gpus)} workers")
         print()
-        wave_state = engine.run_wave(target_layers=settings.wave_target_layers)
+        wave_result = engine.run_wave(target_layers=settings.wave_target_layers)
     else:
-        # Standard chainsaw — parallel random + TPE
         phase_a_result = engine.run_phase_a(n_trials_per_gpu=random_trials_per_gpu)
         if not skip_tpe:
             round_results = engine.run_phase_b(
@@ -281,18 +283,30 @@ Examples:
 
     print(f"\n[bold]=== Run Complete ===[/]")
     print(f"Total time: {format_duration(total_elapsed)}")
-    print(f"Total trials: {engine.get_total_trials()}")
 
-    pareto = engine.get_pareto_front()
-    print_pareto_table(pareto)
+    if settings.wave_mode and wave_result:
+        # Wave summary
+        print(f"\n[bold]=== Wave Summary ===[/]")
+        print(f"Final cycle: {wave_result.cycle + 1}")
+        print(f"Refusals: {wave_result.refusals}")
+        print(f"KL(50t): {wave_result.kl_divergence:.4f}")
+        print(f"KL(1t): {wave_result.kl_headline:.4f}")
+        print(f"Entropy: {wave_result.mean_entropy:.2f}")
+        print(f"Active layers: {wave_result.n_active_layers}/{len(settings.wave_target_layers or [])}")
+        print(f"\nLayer weights:")
+        for idx in sorted(wave_result.frozen_weights.keys()):
+            w = wave_result.frozen_weights[idx]
+            print(f"  Layer {idx:3d}: [{', '.join(f'{v:.3f}' for v in w)}]")
+    else:
+        # Chainsaw Pareto summary
+        print(f"Total trials: {engine.get_total_trials()}")
+        pareto = engine.get_pareto_front()
+        print_pareto_table(pareto)
 
     print(f"\nStudy database: {engine.db_path}")
     print(f"Artifacts: {engine.artifact_dir}")
-    print(f"\nTo inspect live: sqlite3 {engine.db_path}")
-    print(f"Optuna dashboard: optuna-dashboard sqlite:///{engine.db_path}")
-    print(f"\nTo replay a trial and save/chat, use:")
-    print(f"  bogomil  # (loads from {args.checkpoint_dir})")
-
+    print(f"\nTo resume, save, or chat:")
+    print(f"  bogomil --resume --checkpoint-dir {args.checkpoint_dir}")
 
 if __name__ == "__main__":
     main()
