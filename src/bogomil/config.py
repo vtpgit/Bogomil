@@ -398,6 +398,15 @@ class Settings(BaseSettings):
     min_weight_upper: float = 1.0
     ###################################################
 
+    # Federated annealing — alternative optimizer (no Optuna in loop)
+    anneal_mode: bool = False
+    anneal_max_rounds: int = 100
+    anneal_initial_sigma: float = 0.15
+    anneal_sigma_decay: float = 0.85
+    anneal_sigma_min: float = 0.01
+    anneal_patience: int = 10           # rounds without improvement before σ decay
+    anneal_eval_interval: int = 10      # full eval every N rounds
+
     gpus: list[int] | None = Field(
         default=None,
         description=(

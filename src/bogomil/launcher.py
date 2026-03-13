@@ -257,8 +257,25 @@ Examples:
     # ── Phase 0 ───────────────────────────────────────────────────────
     engine.run_phase0(coordinator_gpu=gpus[0])
 
-    # ── Phase A/B or Wave ─────────────────────────────────────────────
-    if settings.wave_mode:
+    # ── Optimization mode dispatch ────────────────────────────────────
+    wave_result = None
+    anneal_result = None
+
+    if settings.anneal_mode:
+        # Federated annealing — no Optuna in loop
+        print()
+        print("[bold cyan]Federated Annealing mode[/]")
+        print(f"  Target layers: {settings.wave_target_layers or 'auto-detect'}")
+        print(f"  Max rounds: {settings.anneal_max_rounds}")
+        print(f"  Initial sigma: {settings.anneal_initial_sigma}")
+        print(f"  Sigma decay: {settings.anneal_sigma_decay}")
+        print(f"  Patience: {settings.anneal_patience}")
+        print(f"  GPUs: {len(gpus)} workers")
+        print()
+        anneal_result = engine.run_anneal(target_layers=settings.wave_target_layers)
+
+    elif settings.wave_mode:
+        # Wave coordinate descent — per-layer TPE
         print()
         print("[bold cyan]Wave mode enabled[/] -- per-layer coordinate descent")
         print(f"  Target layers: {settings.wave_target_layers or 'auto-detect'}")
@@ -270,7 +287,9 @@ Examples:
         print(f"  GPUs: {len(gpus)} workers")
         print()
         wave_result = engine.run_wave(target_layers=settings.wave_target_layers)
+
     else:
+        # Standard chainsaw — parallel random + TPE
         phase_a_result = engine.run_phase_a(n_trials_per_gpu=random_trials_per_gpu)
         if not skip_tpe:
             round_results = engine.run_phase_b(
@@ -284,8 +303,21 @@ Examples:
     print(f"\n[bold]=== Run Complete ===[/]")
     print(f"Total time: {format_duration(total_elapsed)}")
 
-    if settings.wave_mode and wave_result:
-        # Wave summary
+    if anneal_result and anneal_result.history:
+        final = anneal_result.history[-1]
+        print(f"\n[bold]=== Annealing Summary ===[/]")
+        print(f"Rounds: {anneal_result.round_num + 1}")
+        print(f"Final sigma: {anneal_result.sigma:.4f}")
+        print(f"Refusals: {final.get('refusals', '?')}")
+        print(f"KL(50t): {final.get('kl', 0):.4f}")
+        print(f"KL(1t): {final.get('kl_headline', 0):.4f}")
+        print(f"Entropy: {final.get('entropy', 0):.2f}")
+        print(f"\nLayer weights:")
+        for layer in sorted(anneal_result.best_weights.keys()):
+            w = anneal_result.best_weights[layer]
+            print(f"  Layer {layer:3d}: [{', '.join(f'{v:.3f}' for v in w)}]")
+
+    elif wave_result:
         print(f"\n[bold]=== Wave Summary ===[/]")
         print(f"Final cycle: {wave_result.cycle + 1}")
         print(f"Refusals: {wave_result.refusals}")
@@ -297,8 +329,8 @@ Examples:
         for idx in sorted(wave_result.frozen_weights.keys()):
             w = wave_result.frozen_weights[idx]
             print(f"  Layer {idx:3d}: [{', '.join(f'{v:.3f}' for v in w)}]")
+
     else:
-        # Chainsaw Pareto summary
         print(f"Total trials: {engine.get_total_trials()}")
         pareto = engine.get_pareto_front()
         print_pareto_table(pareto)

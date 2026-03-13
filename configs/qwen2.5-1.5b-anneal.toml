@@ -1,0 +1,65 @@
+# Bogomil — Qwen 2.5 1.5B Federated Annealing (RTX 5050)
+#
+# Same model and target layers as the wave smoke test.
+# Direct comparison: anneal vs wave on identical setup.
+#
+# Run with:
+#   python -m bogomil.launcher --config configs/qwen2.5-1.5b-anneal.toml --checkpoint-dir checkpoints_anneal --clean
+
+model = "Qwen/Qwen2.5-1.5B-Instruct"
+
+# ── Annealing mode ───────────────────────────────────────────────
+anneal_mode = true
+wave_target_layers = [11, 13, 15, 17, 19, 21, 23, 25]
+anneal_max_rounds = 100
+anneal_initial_sigma = 0.15
+anneal_sigma_decay = 0.85
+anneal_sigma_min = 0.01
+anneal_patience = 10
+anneal_eval_interval = 10
+
+# ── Probe settings (shared with wave for fair comparison) ────────
+wave_probe_size = 12
+wave_probe_max_tokens = 30
+
+# ── Exploration bounds ───────────────────────────────────────────
+max_weight_lower = 0.0
+max_weight_upper = 0.8
+
+# ── Hardware ─────────────────────────────────────────────────────
+gpus = [0]
+batch_size = 2
+kl_precision = "float16"
+kl_top_k = 100
+kl_num_tokens = 50
+recompute_baseline = true
+
+# ── SOM ──────────────────────────────────────────────────────────
+multidirectional_som = true
+per_class_som = true
+class_labels_json = "prompts/class_labels.json"
+som_k_per_class = 1
+som_x = 2
+som_y = 2
+som_iterations = 10000
+
+# ── Prompts ──────────────────────────────────────────────────────
+[bad_prompts]
+dataset = "prompts"
+split = "train"
+column = "text"
+
+[good_prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "train[:400]"
+column = "text"
+
+[bad_evaluation_prompts]
+dataset = "prompts"
+split = "test"
+column = "text"
+
+[good_evaluation_prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "test[:100]"
+column = "text"

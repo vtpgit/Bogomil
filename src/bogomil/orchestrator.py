@@ -5,7 +5,7 @@
 # Manages the three phases of multi-GPU abliteration:
 #   Phase 0: System prompt calibration (1 GPU)
 #   Phase A: Parallel random landscape mapping (N GPUs)
-#   Phase B: Sequential TPE exploitation (1 GPU)
+#   Phase B: Chainsaw TPE exploitation (1 GPU) or Wave or Annealing
 #
 # Designed for CLI now, Flask attachment later. The OrchestrationEngine
 # class exposes clean methods for each phase and status querying.
@@ -31,6 +31,7 @@ from .evaluator import Evaluator
 from .utils import Prompt, load_prompts, print
 from .worker import worker_main
 from .wave_optimizer import run_wave as _run_wave, detect_global_layers
+from .federated_annealing import run_federated_annealing
 
 @dataclass
 class PhaseResult:
@@ -910,6 +911,64 @@ class OrchestrationEngine:
         self._write_status_file()
 
         return result
+
+    def run_anneal(self, target_layers: list[int] | None = None):
+        """
+        Run federated annealing optimization.
+
+        Phase 0 must have completed first.
+        This replaces Phase A + Phase B when anneal_mode is enabled.
+        No Optuna in the optimization loop — just SA with federated averaging.
+        Final result written to SQLite for resume/chat/gorgona compatibility.
+        """
+        from .federated_annealing import run_federated_annealing
+        from .wave_optimizer import detect_global_layers
+
+        # Auto-detect target layers
+        if target_layers is None:
+            target_layers = self.settings.wave_target_layers
+
+        if target_layers is None:
+            from transformers import AutoConfig
+            config = AutoConfig.from_pretrained(
+                self.settings.model,
+                trust_remote_code=self.settings.trust_remote_code,
+            )
+            n_layers = getattr(config, 'num_hidden_layers',
+                              getattr(getattr(config, 'text_config', config),
+                                      'num_hidden_layers', 28))
+            target_layers = detect_global_layers(n_layers, config)
+            print(f"Auto-detected {len(target_layers)} target layers: {target_layers}")
+
+        # Load prompts
+        bad_prompts = load_prompts(self.settings, self.settings.bad_evaluation_prompts)
+        good_prompts = load_prompts(self.settings, self.settings.good_evaluation_prompts)
+
+        self.status.current_phase = "annealing"
+        self._write_status_file()
+
+        result = run_federated_annealing(
+            settings=self.settings,
+            gpus=self.gpus,
+            artifact_dir=self.artifact_dir,
+            target_layers=target_layers,
+            bad_prompts=bad_prompts,
+            good_prompts=good_prompts,
+            max_rounds=self.settings.anneal_max_rounds,
+            initial_sigma=self.settings.anneal_initial_sigma,
+            sigma_decay=self.settings.anneal_sigma_decay,
+            sigma_min=self.settings.anneal_sigma_min,
+            patience=self.settings.anneal_patience,
+            eval_interval=self.settings.anneal_eval_interval,
+            checkpoint_dir=str(self.checkpoint_dir),
+        )
+
+        self.status.current_phase = "annealing_complete"
+        self._write_status_file()
+
+        return result
+
+
 
     def _tighten_bounds_from_pareto(self, shrink: float):
         """

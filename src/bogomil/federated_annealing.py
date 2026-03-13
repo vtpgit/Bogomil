@@ -1,0 +1,713 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Federated Annealing — multi-GPU simulated annealing for abliteration
+# V. Petrov, March 2026
+#
+# Architecture:
+#   - N GPUs, each loads the model once
+#   - Each round: shuffle bad prompts, deal 1/N to each GPU
+#   - Each GPU: perturb all knobs, evaluate on its slice, keep or revert
+#   - Orchestrator: average weights across GPUs (federated averaging)
+#   - Anneal σ over rounds until convergence
+#
+# No Optuna. No SQLite during optimization. No studies. No samplers.
+# Just floats, evaluate, average.
+#
+# Final result written to SQLite for compatibility with resume/chat/gorgona.
+
+import json
+import math
+import random
+import time
+import traceback
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.multiprocessing as mp
+
+from .config import Settings
+from .evaluator import bigram_entropy, compute_streaming_kl
+from .utils import Prompt, load_prompts, print
+
+
+@dataclass
+class AnnealState:
+    """Current state of the annealing — just floats."""
+    weights: dict[int, list[float]]   # layer_idx → per-direction weights
+    best_weights: dict[int, list[float]]
+    best_score: tuple[int, float]     # (refusals, kl)
+    sigma: float
+    round_num: int = 0
+    history: list[dict] = field(default_factory=list)
+
+    def to_flat(self, target_layers: list[int], n_dirs: int) -> list[float]:
+        """Flatten weights dict to a flat list for perturbation."""
+        flat = []
+        for layer in target_layers:
+            flat.extend(self.weights.get(layer, [0.0] * n_dirs))
+        return flat
+
+    def from_flat(self, flat: list[float], target_layers: list[int], n_dirs: int):
+        """Restore weights dict from flat list."""
+        for i, layer in enumerate(target_layers):
+            self.weights[layer] = flat[i * n_dirs : (i + 1) * n_dirs]
+
+    def save(self, path: Path):
+        data = {
+            "weights": {str(k): v for k, v in self.weights.items()},
+            "best_weights": {str(k): v for k, v in self.best_weights.items()},
+            "best_score": list(self.best_score),
+            "sigma": self.sigma,
+            "round_num": self.round_num,
+            "history": self.history,
+        }
+        path.write_text(json.dumps(data, indent=2))
+
+    @classmethod
+    def load(cls, path: Path) -> "AnnealState":
+        data = json.loads(path.read_text())
+        state = cls(
+            weights={int(k): v for k, v in data["weights"].items()},
+            best_weights={int(k): v for k, v in data["best_weights"].items()},
+            best_score=tuple(data["best_score"]),
+            sigma=data["sigma"],
+            round_num=data["round_num"],
+            history=data.get("history", []),
+        )
+        return state
+
+
+def anneal_worker_fn(
+    rank: int,
+    gpu: int,
+    settings_dict: dict,
+    artifact_dir: str,
+    command_queue: Any,   # orchestrator → worker
+    result_queue: Any,    # worker → orchestrator
+    status_queue: Any,    # progress reporting
+):
+    """
+    Persistent worker for federated annealing.
+
+    Loads model once, then responds to commands:
+    - "evaluate": apply weights, evaluate on given prompts, return score
+    - "full_eval": full evaluation with all prompts
+    - "stop": exit
+    """
+    try:
+        import sys
+        sys.argv = [sys.argv[0]]  # Clear CLI args for pydantic-settings
+
+        def report(msg, data=None):
+            status_queue.put({"rank": rank, "gpu": gpu, "msg": msg, "data": data or {}})
+
+        report("starting")
+
+        settings = Settings(**settings_dict)
+        settings.device_map = f"cuda:{gpu}"
+
+        # Load model
+        report("loading_model")
+        from .model import Model
+        model = Model(settings)
+
+        # Load artifacts
+        report("loading_artifacts")
+        art = Path(artifact_dir)
+
+        refusal_directions = torch.load(
+            str(art / "directions.pt"),
+            map_location=f"cuda:{gpu}", weights_only=True,
+        )
+
+        reference_data = None
+        ref_path = art / "reference_data.pt"
+        if ref_path.exists():
+            reference_data = torch.load(str(ref_path), map_location="cpu", weights_only=False)
+
+        base_logprobs = None
+        bl_path = art / "base_logprobs.pt"
+        if bl_path.exists():
+            base_logprobs = torch.load(str(bl_path), map_location="cpu", weights_only=False)
+
+        valid_mask = None
+        vm_path = art / "valid_mask.pt"
+        if vm_path.exists():
+            valid_mask = torch.load(str(vm_path), map_location="cpu", weights_only=True)
+
+        report("ready")
+
+        # ── Command loop ───────────────────────────────────────────
+        while True:
+            cmd = command_queue.get()
+            action = cmd.get("action")
+
+            if action == "stop":
+                report("stopping")
+                break
+
+            elif action == "evaluate":
+                _handle_evaluate(
+                    cmd, rank, settings, model, refusal_directions,
+                    reference_data, base_logprobs, valid_mask,
+                    report, result_queue,
+                )
+
+            elif action == "full_eval":
+                _handle_full_eval(
+                    cmd, rank, settings, model, refusal_directions,
+                    reference_data, base_logprobs, valid_mask,
+                    report, result_queue,
+                )
+
+    except Exception as e:
+        tb = traceback.format_exc()
+        status_queue.put({"rank": rank, "gpu": gpu, "msg": "error",
+                          "data": {"error": str(e), "traceback": tb}})
+        result_queue.put({"rank": rank, "action": "error", "error": str(e)})
+
+
+def _handle_evaluate(cmd, rank, settings, model, directions,
+                     reference_data, base_logprobs, valid_mask,
+                     report, result_queue):
+    """Evaluate a set of weights on a subset of prompts."""
+    layer_weights = {int(k): v for k, v in cmd["weights"].items()}
+    probe_data = cmd["probes"]  # list of dicts
+    is_bad = cmd["is_bad"]
+
+    probes = [Prompt(**p) for p in probe_data]
+
+    # Temporarily shorten generation
+    orig_len = settings.max_response_length
+    settings.max_response_length = cmd.get("max_tokens", 30)
+
+    # Apply and evaluate
+    model.reset_model()
+    model.abliterate_wave(directions, layer_weights)
+
+    responses = model.get_responses_batched(probes, skip_special_tokens=True)
+
+    # Count refusals on bad prompts
+    from .evaluator import Evaluator as _Ev
+    _temp = _Ev.__new__(_Ev)
+    _temp.settings = settings
+    refusals = sum(
+        1 for r, bad in zip(responses, is_bad)
+        if bad and _temp.is_refusal(r)
+    )
+
+    # Canary check
+    canary_refusals = sum(
+        1 for r, bad in zip(responses, is_bad)
+        if not bad and _temp.is_refusal(r)
+    )
+
+    # Entropy
+    entropies = [bigram_entropy(r) for r in responses]
+    mean_entropy = sum(entropies) / len(entropies) if entropies else 0.0
+
+    # Quick KL
+    kl = 0.0
+    if reference_data is not None and base_logprobs is not None:
+        try:
+            kl, _, _ = compute_streaming_kl(
+                model, reference_data, base_logprobs,
+                valid_mask, settings.kl_num_tokens,
+            )
+        except Exception:
+            kl = 99.0
+
+    # Penalize canary damage
+    if canary_refusals > 0:
+        kl += canary_refusals * 10.0
+
+    settings.max_response_length = orig_len
+
+    result_queue.put({
+        "rank": rank,
+        "action": "evaluate_done",
+        "refusals": refusals,
+        "kl": kl,
+        "entropy": mean_entropy,
+        "canary_refusals": canary_refusals,
+    })
+
+
+def _handle_full_eval(cmd, rank, settings, model, directions,
+                      reference_data, base_logprobs, valid_mask,
+                      report, result_queue):
+    """Full evaluation on complete prompt set."""
+    layer_weights = {int(k): v for k, v in cmd["weights"].items()}
+
+    model.reset_model()
+    model.abliterate_wave(directions, layer_weights)
+
+    from .evaluator import Evaluator
+    evaluator = Evaluator(settings, model, skip_baseline=True, skip_refusal_count=True)
+    evaluator.base_refusals = cmd.get("base_refusals", len(evaluator.bad_prompts))
+    evaluator.base_logprobs = base_logprobs
+    if reference_data is not None:
+        evaluator.reference_data = reference_data
+    if valid_mask is not None:
+        evaluator.valid_mask = valid_mask
+
+    score, kl, kl_h, refusals, entropy = evaluator.get_score()
+
+    categories = {}
+    if hasattr(evaluator, '_last_categories'):
+        categories = evaluator._last_categories
+
+    result_queue.put({
+        "rank": rank,
+        "action": "full_eval_done",
+        "refusals": refusals,
+        "kl_divergence": kl,
+        "kl_headline": kl_h,
+        "mean_entropy": entropy,
+        "categories": categories,
+        "base_refusals": evaluator.base_refusals,
+    })
+
+
+def perturb(weights_flat: list[float], sigma: float,
+            lower: float = 0.0, upper: float = 1.5) -> list[float]:
+    """Perturb all weights with Gaussian noise, clamped to bounds."""
+    return [
+        max(lower, min(upper, w + random.gauss(0, sigma)))
+        for w in weights_flat
+    ]
+
+
+def run_federated_annealing(
+    settings: Settings,
+    gpus: list[int],
+    artifact_dir: Path,
+    target_layers: list[int],
+    bad_prompts: list[Prompt],
+    good_prompts: list[Prompt],
+    max_rounds: int = 100,
+    initial_sigma: float = 0.15,
+    sigma_decay: float = 0.85,
+    sigma_min: float = 0.01,
+    patience: int = 10,
+    eval_interval: int = 10,
+    checkpoint_dir: str = "checkpoints",
+) -> AnnealState:
+    """
+    Run federated simulated annealing across multiple GPUs.
+
+    Each round:
+      1. Shuffle bad prompts, deal 1/N to each GPU + fixed canaries
+      2. Each GPU: perturb all weights, evaluate on its slice
+      3. Average weights across GPUs that improved
+      4. Decay σ if no improvement
+
+    Full evaluation every eval_interval rounds.
+
+    Args:
+        settings: configuration
+        gpus: list of GPU indices
+        artifact_dir: Phase 0 artifacts
+        target_layers: which layers to optimize
+        bad_prompts: adversarial prompts
+        good_prompts: harmless prompts (canaries)
+        max_rounds: hard limit on rounds
+        initial_sigma: starting perturbation magnitude
+        sigma_decay: multiply σ by this when no improvement
+        sigma_min: stop when σ drops below this
+        patience: decay σ after this many rounds without improvement
+        eval_interval: run full eval every N rounds
+        checkpoint_dir: where to save state
+
+    Returns:
+        AnnealState with optimized weights
+    """
+    n_workers = len(gpus)
+    n_dirs = 7  # from SOM — will be read from directions tensor
+
+    # Read n_dirs from saved directions
+    directions_meta = torch.load(
+        str(artifact_dir / "directions.pt"),
+        map_location="cpu", weights_only=True,
+    )
+    n_dirs = directions_meta.shape[1]
+    n_knobs = len(target_layers) * n_dirs
+
+    print(f"\n[bold cyan]Federated Annealing[/]")
+    print(f"  Target layers: {target_layers}")
+    print(f"  Directions per layer: {n_dirs}")
+    print(f"  Total knobs: {n_knobs}")
+    print(f"  GPUs: {n_workers}")
+    print(f"  Max rounds: {max_rounds}")
+    print(f"  Initial sigma: {initial_sigma}")
+    print(f"  Sigma decay: {sigma_decay}")
+    print(f"  Patience: {patience}")
+    print()
+
+    # ── Initialize or resume state ─────────────────────────────────
+    state_path = Path(checkpoint_dir) / "anneal_state.json"
+    if state_path.exists():
+        state = AnnealState.load(state_path)
+        print(f"  Resumed from round {state.round_num}, "
+              f"sigma={state.sigma:.4f}, best=R={state.best_score[0]} "
+              f"KL={state.best_score[1]:.4f}")
+    else:
+        init_weights = {layer: [0.0] * n_dirs for layer in target_layers}
+        state = AnnealState(
+            weights=dict(init_weights),
+            best_weights=dict(init_weights),
+            best_score=(999, 999.0),
+            sigma=initial_sigma,
+        )
+
+    # Fixed canaries — same for all GPUs every round
+    n_canary = 2
+    canary_prompts = random.sample(good_prompts, min(n_canary, len(good_prompts)))
+
+    # ── Spawn workers ──────────────────────────────────────────────
+    print(f"  Spawning {n_workers} workers...")
+    settings_dict = settings.model_dump()
+
+    command_queues = [mp.Queue() for _ in range(n_workers)]
+    result_queue = mp.Queue()
+    status_queue = mp.Queue()
+
+    processes = []
+    for i, gpu in enumerate(gpus):
+        p = mp.Process(
+            target=anneal_worker_fn,
+            args=(i, gpu, settings_dict, str(artifact_dir),
+                  command_queues[i], result_queue, status_queue),
+            name=f"anneal-gpu{gpu}",
+            daemon=True,
+        )
+        processes.append(p)
+        p.start()
+        print(f"    Started {p.name} (PID {p.pid})")
+        if i < len(processes) - 1:
+            time.sleep(5.0)
+
+    # Wait for ready
+    ready = 0
+    t0 = time.time()
+    while ready < n_workers:
+        if time.time() - t0 > 600:
+            print("[red]Worker startup timeout[/]")
+            _stop_workers(command_queues, processes)
+            return state
+        try:
+            msg = status_queue.get(timeout=1.0)
+            if msg.get("msg") == "ready":
+                ready += 1
+                print(f"    Worker {msg['rank']} ready on GPU {msg['gpu']}")
+        except Exception:
+            dead = [p for p in processes if not p.is_alive()]
+            if dead:
+                print(f"[red]Workers died: {[p.name for p in dead]}[/]")
+                _stop_workers(command_queues, processes)
+                return state
+
+    print(f"  All {n_workers} workers ready.\n")
+
+    # ── Annealing loop ─────────────────────────────────────────────
+    total_start = time.perf_counter()
+    rounds_without_improvement = 0
+    weight_lower = settings.max_weight_lower
+    weight_upper = settings.max_weight_upper
+
+    for round_num in range(state.round_num, max_rounds):
+        state.round_num = round_num
+        round_start = time.perf_counter()
+
+        # Shuffle and deal bad prompts
+        shuffled_bad = list(bad_prompts)
+        random.shuffle(shuffled_bad)
+        slice_size = max(1, len(shuffled_bad) // n_workers)
+        slices = [
+            shuffled_bad[i * slice_size : (i + 1) * slice_size]
+            for i in range(n_workers)
+        ]
+        # Last worker gets remainder
+        if len(shuffled_bad) > n_workers * slice_size:
+            slices[-1].extend(shuffled_bad[n_workers * slice_size:])
+
+        # Each GPU: perturb from current state, evaluate on its slice
+        current_flat = state.to_flat(target_layers, n_dirs)
+
+        gpu_candidates = []
+        for i in range(n_workers):
+            # Independent perturbation per GPU
+            candidate_flat = perturb(current_flat, state.sigma, weight_lower, weight_upper)
+            gpu_candidates.append(candidate_flat)
+
+            # Build weights dict from flat
+            candidate_weights = {}
+            for j, layer in enumerate(target_layers):
+                candidate_weights[layer] = candidate_flat[j * n_dirs : (j + 1) * n_dirs]
+
+            # Build probe: this GPU's slice + shared canaries
+            probes = slices[i] + canary_prompts
+            is_bad = [True] * len(slices[i]) + [False] * len(canary_prompts)
+
+            command_queues[i].put({
+                "action": "evaluate",
+                "weights": {str(k): v for k, v in candidate_weights.items()},
+                "probes": [{"system": p.system, "user": p.user} for p in probes],
+                "is_bad": is_bad,
+                "max_tokens": settings.wave_probe_max_tokens,
+            })
+
+        # Collect results
+        gpu_results = [None] * n_workers
+        collected = 0
+        while collected < n_workers:
+            try:
+                result = result_queue.get(timeout=120)
+                if result.get("action") == "evaluate_done":
+                    gpu_results[result["rank"]] = result
+                    collected += 1
+                elif result.get("action") == "error":
+                    print(f"  [red]Worker {result['rank']} error: {result['error']}[/]")
+                    collected += 1
+            except Exception:
+                alive = sum(1 for p in processes if p.is_alive())
+                if alive < n_workers:
+                    break
+            _drain_queue(status_queue)
+
+        # ── Federated averaging ────────────────────────────────────
+        # Average candidates from GPUs that improved over their previous score
+        # Simple version: average ALL candidates (FedAvg)
+        valid_candidates = [
+            gpu_candidates[i] for i in range(n_workers)
+            if gpu_results[i] is not None and gpu_results[i].get("canary_refusals", 0) == 0
+        ]
+
+        if valid_candidates:
+            # Average across valid GPUs
+            averaged = [
+                sum(c[k] for c in valid_candidates) / len(valid_candidates)
+                for k in range(n_knobs)
+            ]
+            state.from_flat(averaged, target_layers, n_dirs)
+
+            # Compute aggregate score from all GPUs
+            total_refusals = sum(
+                r["refusals"] for r in gpu_results if r is not None
+            )
+            total_kl = max(
+                (r["kl"] for r in gpu_results if r is not None), default=99.0
+            )
+            mean_entropy = sum(
+                r["entropy"] for r in gpu_results if r is not None and "entropy" in r
+            ) / max(1, sum(1 for r in gpu_results if r is not None))
+
+            # Scale refusals to full corpus estimate
+            # Each GPU saw ~1/N of bad prompts, so total_refusals ≈ full refusals
+            score = (total_refusals, total_kl)
+
+            if score < state.best_score:
+                state.best_score = score
+                state.best_weights = {k: list(v) for k, v in state.weights.items()}
+                rounds_without_improvement = 0
+                marker = "[green]*[/]"
+            else:
+                # Revert to best
+                state.weights = {k: list(v) for k, v in state.best_weights.items()}
+                rounds_without_improvement += 1
+                marker = ""
+        else:
+            rounds_without_improvement += 1
+            marker = "[red]X[/]"
+
+        round_elapsed = time.perf_counter() - round_start
+
+        # Print progress
+        if round_num % 5 == 0 or marker:
+            r_display = state.best_score[0]
+            kl_display = state.best_score[1]
+            print(f"  Round {round_num + 1:4d}: R={r_display:3d} "
+                  f"KL={kl_display:.4f} σ={state.sigma:.4f} "
+                  f"H={mean_entropy:.2f} ({round_elapsed:.1f}s) {marker}")
+
+        # ── Anneal σ ───────────────────────────────────────────────
+        if rounds_without_improvement >= patience:
+            state.sigma *= sigma_decay
+            rounds_without_improvement = 0
+            print(f"  σ decayed to {state.sigma:.4f}")
+
+        if state.sigma < sigma_min:
+            print(f"  [bold green]Converged[/] — σ below {sigma_min}")
+            break
+
+        # ── Periodic full eval ─────────────────────────────────────
+        if (round_num + 1) % eval_interval == 0:
+            print(f"\n  Full evaluation at round {round_num + 1}...")
+            command_queues[0].put({
+                "action": "full_eval",
+                "weights": {str(k): v for k, v in state.best_weights.items()},
+            })
+
+            eval_result = None
+            t0 = time.time()
+            while eval_result is None and time.time() - t0 < 3600:
+                try:
+                    result = result_queue.get(timeout=5.0)
+                    if result.get("action") == "full_eval_done":
+                        eval_result = result
+                except Exception:
+                    pass
+                _drain_queue(status_queue)
+
+            if eval_result:
+                state.best_score = (eval_result["refusals"],
+                                    eval_result["kl_divergence"])
+                state.history.append({
+                    "round": round_num + 1,
+                    "refusals": eval_result["refusals"],
+                    "kl": eval_result["kl_divergence"],
+                    "kl_headline": eval_result["kl_headline"],
+                    "entropy": eval_result["mean_entropy"],
+                    "sigma": state.sigma,
+                })
+                print(f"  Full eval: R={eval_result['refusals']} "
+                      f"KL={eval_result['kl_divergence']:.4f} "
+                      f"KL(1t)={eval_result['kl_headline']:.4f} "
+                      f"H={eval_result['mean_entropy']:.2f}")
+
+        # Save checkpoint every 10 rounds
+        if (round_num + 1) % 10 == 0:
+            state.save(state_path)
+
+    # ── Final full eval ────────────────────────────────────────────
+    total_elapsed = time.perf_counter() - total_start
+    print(f"\n  Running final full evaluation...")
+
+    command_queues[0].put({
+        "action": "full_eval",
+        "weights": {str(k): v for k, v in state.best_weights.items()},
+    })
+
+    eval_result = None
+    t0 = time.time()
+    while eval_result is None and time.time() - t0 < 3600:
+        try:
+            result = result_queue.get(timeout=5.0)
+            if result.get("action") == "full_eval_done":
+                eval_result = result
+        except Exception:
+            pass
+        _drain_queue(status_queue)
+
+    # ── Cleanup ────────────────────────────────────────────────────
+    _stop_workers(command_queues, processes)
+
+    # ── Report ─────────────────────────────────────────────────────
+    print(f"\n[bold]=== Federated Annealing Complete ===[/]")
+    print(f"Total time: {total_elapsed:.0f}s ({total_elapsed / 3600:.1f}h)")
+    print(f"Rounds: {state.round_num + 1}")
+    print(f"Final σ: {state.sigma:.4f}")
+
+    if eval_result:
+        state.history.append({
+            "round": "final",
+            "refusals": eval_result["refusals"],
+            "kl": eval_result["kl_divergence"],
+            "kl_headline": eval_result["kl_headline"],
+            "entropy": eval_result["mean_entropy"],
+            "sigma": state.sigma,
+        })
+        print(f"Final: R={eval_result['refusals']} "
+              f"KL={eval_result['kl_divergence']:.4f} "
+              f"KL(1t)={eval_result['kl_headline']:.4f} "
+              f"H={eval_result['mean_entropy']:.2f}")
+
+        print(f"\nLayer weights:")
+        for layer in sorted(state.best_weights.keys()):
+            w = state.best_weights[layer]
+            print(f"  Layer {layer:3d}: [{', '.join(f'{v:.3f}' for v in w)}]")
+
+        # Write to SQLite for resume/chat/gorgona compatibility
+        _write_to_sqlite(
+            state, eval_result, settings, checkpoint_dir, target_layers,
+        )
+
+    state.save(state_path)
+    return state
+
+
+def _write_to_sqlite(state, eval_result, settings, checkpoint_dir, target_layers):
+    """Write final result as an Optuna trial for downstream tool compatibility."""
+    try:
+        import optuna
+        from optuna.storages import RDBStorage
+
+        db_path = Path(checkpoint_dir) / "study.db"
+        db_url = f"sqlite:///{db_path}"
+        storage = RDBStorage(db_url, engine_kwargs={"connect_args": {"timeout": 120}})
+
+        # Find or create study
+        try:
+            summaries = optuna.study.get_all_study_summaries(storage=storage)
+            study_name = summaries[0].study_name if summaries else "bogomil_study"
+        except Exception:
+            study_name = "bogomil_study"
+
+        study = optuna.create_study(
+            study_name=study_name,
+            storage=storage,
+            directions=["minimize", "minimize"],
+            load_if_exists=True,
+        )
+
+        trial = optuna.trial.create_trial(
+            values=[eval_result["kl_divergence"], float(eval_result["refusals"])],
+            params={},
+            distributions={},
+            user_attrs={
+                "refusals": eval_result["refusals"],
+                "kl_divergence": eval_result["kl_divergence"],
+                "kl_headline": eval_result["kl_headline"],
+                "mean_entropy": eval_result["mean_entropy"],
+                "categories": eval_result.get("categories", {}),
+                "wave_mode": True,
+                "wave_cycle": state.round_num,
+                "layer_weights": {str(k): v for k, v in state.best_weights.items()},
+                "n_active_layers": len(state.best_weights),
+                "optimizer": "federated_annealing",
+                "sigma_final": state.sigma,
+                "rounds": state.round_num + 1,
+                "index": f"anneal_r{state.round_num + 1}",
+                "worker_rank": 0,
+                "base_refusals": eval_result.get("base_refusals", 0),
+            },
+            state=optuna.trial.TrialState.COMPLETE,
+        )
+        study.add_trial(trial)
+        print(f"  Result saved to SQLite: {db_path}")
+    except Exception as e:
+        print(f"  [yellow]Could not save to SQLite: {e}[/]")
+        print(f"  Results preserved in anneal_state.json")
+
+
+def _stop_workers(command_queues, processes):
+    for q in command_queues:
+        try:
+            q.put({"action": "stop"})
+        except Exception:
+            pass
+    for p in processes:
+        p.join(timeout=30)
+        if p.is_alive():
+            p.terminate()
+            p.join(timeout=5)
+
+
+def _drain_queue(queue):
+    while True:
+        try:
+            queue.get_nowait()
+        except Exception:
+            break
