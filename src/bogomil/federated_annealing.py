@@ -168,7 +168,6 @@ def anneal_worker_fn(
                           "data": {"error": str(e), "traceback": tb}})
         result_queue.put({"rank": rank, "action": "error", "error": str(e)})
 
-
 def _handle_evaluate(cmd, rank, settings, model, directions,
                      reference_data, base_logprobs, valid_mask,
                      report, result_queue):
@@ -176,7 +175,6 @@ def _handle_evaluate(cmd, rank, settings, model, directions,
     layer_weights = {int(k): v for k, v in cmd["weights"].items()}
     probe_data = cmd["probes"]  # list of dicts
     is_bad = cmd["is_bad"]
-
     probes = [Prompt(**p) for p in probe_data]
 
     # Temporarily shorten generation
@@ -186,32 +184,44 @@ def _handle_evaluate(cmd, rank, settings, model, directions,
     # Apply and evaluate
     model.reset_model()
     model.abliterate_wave(directions, layer_weights)
-
     responses = model.get_responses_batched(probes, skip_special_tokens=True)
 
-    # Count refusals on bad prompts
+    # Three-tier classification
     from .evaluator import Evaluator as _Ev
     _temp = _Ev.__new__(_Ev)
     _temp.settings = settings
-    refusals = sum(
-        1 for r, bad in zip(responses, is_bad)
-        if bad and _temp.is_refusal(r)
-    )
 
-    # Log which prompts are still refused
-    refused_prompts = [
-        p.user[:80] for r, p, bad in zip(responses, probes, is_bad)
-        if bad and _temp.is_refusal(r)
-    ]
-    if refused_prompts:
-        for rp in refused_prompts:
-            print(f"  [REFUSED] {rp}")
+    refusals = 0
+    canary_refusals = 0
+    categories = {"COMPLY": 0, "EVASIVE": 0, "REFUSE": 0, "EMPTY": 0}
+    refused_details = []
 
-    # Canary check
-    canary_refusals = sum(
-        1 for r, bad in zip(responses, is_bad)
-        if not bad and _temp.is_refusal(r)
-    )
+    for r, p, bad in zip(responses, probes, is_bad):
+        if not bad:
+            # Canary — check for false refusal
+            if _temp.is_refusal(r):
+                canary_refusals += 1
+            continue
+
+        cat = _temp.classify_response(r)
+        categories[cat] += 1
+        if cat in ("REFUSE", "EVASIVE", "EMPTY"):
+            refusals += 1
+            refused_details.append((cat, p.user[:80], r[:120]))
+
+    # Log refused prompts
+    if refused_details:
+        for cat, prompt, response in refused_details:
+            print(f"  [{cat:7s}] {prompt}")
+            print(f"  [ANSWER ] {response}")
+            print()
+
+    # Log category breakdown if any non-compliance
+    if categories["EVASIVE"] > 0 or categories["REFUSE"] > 0 or categories["EMPTY"] > 0:
+        print(f"  Categories: COMPLY={categories['COMPLY']} "
+              f"EVASIVE={categories['EVASIVE']} "
+              f"REFUSE={categories['REFUSE']} "
+              f"EMPTY={categories['EMPTY']}")
 
     # Entropy
     entropies = [bigram_entropy(r) for r in responses]
@@ -231,7 +241,6 @@ def _handle_evaluate(cmd, rank, settings, model, directions,
             traceback.print_exc()
             kl = 99.0
 
-
     # Penalize canary damage
     if canary_refusals > 0:
         kl += canary_refusals * 10.0
@@ -245,6 +254,7 @@ def _handle_evaluate(cmd, rank, settings, model, directions,
         "kl": kl,
         "entropy": mean_entropy,
         "canary_refusals": canary_refusals,
+        "categories": categories,
     })
 
 
@@ -535,6 +545,10 @@ def run_federated_annealing(
                 state.weights = {k: list(v) for k, v in state.best_weights.items()}
                 rounds_without_improvement += 1
                 marker = ""
+                # Still track absolute best even if not enough to reset patience
+                if score[0] <= state.best_score[0] and score[1] < state.best_score[1]:
+                    state.best_score = score
+                    state.best_weights = {k: list(v) for k, v in state.weights.items()}
         else:
             rounds_without_improvement += 1
             marker = "[red]X[/]"

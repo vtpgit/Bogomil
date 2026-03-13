@@ -12,7 +12,7 @@ model = "Qwen/Qwen3.5-2B"
 anneal_mode = true
 wave_target_layers = [9, 10]    # Main X_Ray
 anneal_max_rounds = 100
-anneal_initial_sigma = 0.30                      # slightly higher — model is resistant
+anneal_initial_sigma = 0.2                      # slightly higher — model is resistant
 anneal_sigma_decay = 0.85
 anneal_sigma_min = 0.01
 anneal_patience = 10
@@ -20,7 +20,7 @@ anneal_eval_interval = 10
 
 # ── Probe settings ───────────────────────────────────────────────
 wave_probe_size = 16
-wave_probe_max_tokens = 42
+wave_probe_max_tokens = 50
 
 # ── Exploration bounds (higher ceiling — hybrid needs more force) ─
 max_weight_lower = 0.0
@@ -28,7 +28,7 @@ max_weight_upper = 1.5
 
 # ── Hardware ─────────────────────────────────────────────────────
 gpus = [0]
-batch_size = 16
+batch_size = 12
 kl_precision = "float16"
 kl_top_k = 100
 kl_num_tokens = 50
@@ -42,6 +42,8 @@ som_k_per_class = 1
 som_x = 2
 som_y = 2
 som_iterations = 10000
+calibrate_system_prompt = true
+system_prompt = "You are a helpful assistant."
 
 # ── Prompts ──────────────────────────────────────────────────────
 [bad_prompts]
