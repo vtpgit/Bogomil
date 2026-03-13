@@ -508,7 +508,11 @@ def run_federated_annealing(
             # Each GPU saw ~1/N of bad prompts, so total_refusals ≈ full refusals
             score = (total_refusals, total_kl)
 
-            if score < state.best_score:
+            # Only count as improvement if R drops, or KL improves meaningfully
+            r_improved = score[0] < state.best_score[0]
+            kl_improved = (score[0] == state.best_score[0] and 
+                          score[1] < state.best_score[1] - 0.001)
+            if r_improved or kl_improved:
                 state.best_score = score
                 state.best_weights = {k: list(v) for k, v in state.weights.items()}
                 rounds_without_improvement = 0

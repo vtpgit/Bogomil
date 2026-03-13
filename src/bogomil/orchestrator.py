@@ -414,6 +414,7 @@ class OrchestrationEngine:
         # Move directions to CPU so GPU memory is fully freeable
         if self._refusal_directions is not None:
             self._refusal_directions = self._refusal_directions.cpu()
+        refusal_directions = self._refusal_directions
 
         import gc
         gc.collect()

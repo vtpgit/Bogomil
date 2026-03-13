@@ -20,7 +20,7 @@ anneal_eval_interval = 10
 
 # ── Probe settings ───────────────────────────────────────────────
 wave_probe_size = 12
-wave_probe_max_tokens = 30
+wave_probe_max_tokens = 42
 
 # ── Exploration bounds (higher ceiling — hybrid needs more force) ─
 max_weight_lower = 0.0
