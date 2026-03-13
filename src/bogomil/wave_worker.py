@@ -54,6 +54,8 @@ def wave_worker_main(
     - "stop": exit cleanly
     """
     try:
+        import sys
+        sys.argv = [sys.argv[0]]  # Clear inherited CLI args — pydantic-settings auto-parses them
         def report(msg: str, data: dict | None = None):
             status_queue.put({
                 "type": "wave_worker",

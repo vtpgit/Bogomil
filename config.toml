@@ -17,9 +17,13 @@ max_batch_size = 32
 
 # wave parameters
 wave_mode = true
-wave_target_layers = [11, 13, 15, 17, 19, 21, 23, 25]
+#wave_target_layers = [11, 13, 15, 17, 19, 21, 23, 25]
+#wave_target_layers = [3, 5, 7, 9, 11, 13, 15, 17] # Test early layers + stop before layer 20
+wave_target_layers = [13, 16, 17, 18, 19, 20, 21]
 wave_trials_per_layer = 5
-wave_cycles = 2
+wave_max_cycles = 2
+wave_min_cycles = 1
+wave_convergence_threshold = 0.05
 wave_probe_size = 12
 wave_probe_max_tokens = 30
 wave_kl_tokens = 5

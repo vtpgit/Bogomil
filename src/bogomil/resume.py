@@ -235,7 +235,7 @@ def run_resume(settings: Settings, checkpoint_dir: str):
         print()
         selected = prompt_select("Select a trial:", choices)
 
-        if selected is None:
+        if selected is None or not hasattr(selected, 'user_attrs'):
             break
 
         # Apply abliteration

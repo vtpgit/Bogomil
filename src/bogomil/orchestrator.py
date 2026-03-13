@@ -408,6 +408,7 @@ class OrchestrationEngine:
         if hasattr(evaluator, 'valid_mask'):
             evaluator.valid_mask = None
         del model, evaluator
+        print("* Phase 0 model unloaded (workers will load fresh copies)")
 
         # Move directions to CPU so GPU memory is fully freeable
         if self._refusal_directions is not None:
@@ -420,16 +421,15 @@ class OrchestrationEngine:
 
         # Create the shared Optuna study
         storage = self._create_storage()
-        optuna.create_study(
+        _study = optuna.create_study(
             study_name=self.study_name,
             storage=storage,
             directions=["minimize", "minimize"],
             load_if_exists=True,
         )
+        _study.set_user_attr("settings", self.settings.model_dump_json())
         print(f"* Optuna study created: {self.study_name}")
-
-        study.set_user_attr("settings", self.settings.model_dump_json())
-
+        
         # Save initial parameter bounds for workers and between-round tightening
         last_layer_index = refusal_directions.shape[0] - 1  # layers dimension
         initial_bounds = {
