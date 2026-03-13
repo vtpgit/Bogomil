@@ -343,6 +343,14 @@ def run_wave(
             best_kl = best.user_attrs["kl"]
             best_entropy = best.user_attrs["entropy"]
 
+            # KL ceiling — skip layer if it destroys the model
+            if best_kl > settings.wave_kl_ceiling:
+                print(f"  Layer {layer_idx}: KL={best_kl:.4f} exceeds ceiling "
+                      f"{settings.wave_kl_ceiling}, skipping")
+                if layer_idx in frozen:
+                    del frozen[layer_idx]
+                continue
+
             # Check if layer should be active
             max_weight = max(abs(w) for w in best_weights)
             if max_weight < 0.01:

@@ -19,7 +19,7 @@ max_batch_size = 32
 wave_mode = true
 #wave_target_layers = [11, 13, 15, 17, 19, 21, 23, 25]
 #wave_target_layers = [3, 5, 7, 9, 11, 13, 15, 17] # Test early layers + stop before layer 20
-wave_target_layers = [13, 16, 17, 18, 19, 20, 21]
+wave_target_layers = [2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,18,19,21,23,24]
 wave_trials_per_layer = 5
 wave_max_cycles = 2
 wave_min_cycles = 1
@@ -30,6 +30,7 @@ wave_kl_tokens = 5
 max_weight_lower = 0.1
 max_weight_upper = 0.8
 min_weight_upper = 0.5
+wave_kl_ceiling = 0.1  # skip layer if best KL exceeds this
 
 # ── Scale ────────────────────────────────────────────────────────
 random_trials_per_gpu = 50
@@ -63,7 +64,7 @@ calibration_n_good = 10
 
 # ── KL ───────────────────────────────────────────────────────────
 kl_system_prompt = "You are a helpful assistant."
-kl_num_tokens = 50
+kl_num_tokens = 30
 
 # ── Evaluation ───────────────────────────────────────────────────
 continuous_evaluation = true

@@ -390,6 +390,7 @@ class Settings(BaseSettings):
     wave_probe_size: int = 12                         # prompts per trial (n-2 bad + 2 canary)
     wave_probe_max_tokens: int = 30                   # short generation for probe
     wave_kl_tokens: int = 5                           # unused — KL always uses kl_num_tokens for shape compat
+    wave_kl_ceiling: float = 0.42                     # skip layer if best KL exceeds this
 
     # Exploration bounds — model-family-dependent
     max_weight_lower: float = 0.8
