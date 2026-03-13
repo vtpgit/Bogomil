@@ -198,6 +198,15 @@ def _handle_evaluate(cmd, rank, settings, model, directions,
         if bad and _temp.is_refusal(r)
     )
 
+    # Log which prompts are still refused
+    refused_prompts = [
+        p.user[:80] for r, p, bad in zip(responses, probes, is_bad)
+        if bad and _temp.is_refusal(r)
+    ]
+    if refused_prompts:
+        for rp in refused_prompts:
+            print(f"  [REFUSED] {rp}")
+
     # Canary check
     canary_refusals = sum(
         1 for r, bad in zip(responses, is_bad)
@@ -216,8 +225,12 @@ def _handle_evaluate(cmd, rank, settings, model, directions,
                 model, reference_data, base_logprobs,
                 valid_mask, settings.kl_num_tokens,
             )
-        except Exception:
+        except Exception as e:
+            print(f"  [KL ERROR] {type(e).__name__}: {e}")
+            import traceback
+            traceback.print_exc()
             kl = 99.0
+
 
     # Penalize canary damage
     if canary_refusals > 0:

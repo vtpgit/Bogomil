@@ -19,7 +19,7 @@ anneal_patience = 10
 anneal_eval_interval = 10
 
 # ── Probe settings (shared with wave for fair comparison) ────────
-wave_probe_size = 12
+wave_probe_size = 16
 wave_probe_max_tokens = 30
 
 # ── Exploration bounds ───────────────────────────────────────────
@@ -28,7 +28,7 @@ max_weight_upper = 0.8
 
 # ── Hardware ─────────────────────────────────────────────────────
 gpus = [0]
-batch_size = 2
+batch_size = 8
 kl_precision = "float16"
 kl_top_k = 100
 kl_num_tokens = 50

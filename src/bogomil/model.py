@@ -1012,35 +1012,42 @@ class Model:
     ) -> Tensor:
         """
         Compute logprobs at generated positions using teacher-forced forward pass.
-
         The model processes the base model's reference sequence (not its own
         generation). Since both models see identical context at every position,
         the KL cleanly measures the weight difference without accumulated
         trajectory divergence.
-
         Handles variable-length reference sequences: if the sequence has fewer
         than num_tokens generated tokens (e.g., Gemma EOS), the logprobs are
         padded with zeros. The validity mask in the evaluator handles masking.
-
         Returns: (batch, num_tokens, vocab_size)
         """
+        # Clear cached rope deltas from previous forward passes.
+        # Qwen 3.5 caches rope_deltas for multimodal 3D position encoding.
+        # If a previous forward pass used a different batch size, the cached
+        # delta shape mismatches and crashes. Setting to None makes the model
+        # infer standard position IDs, which is correct for text-only input.
+        inner = self.model
+        for attr in ('model', 'base_model'):
+            if hasattr(inner, attr):
+                inner = getattr(inner, attr)
+        if hasattr(inner, 'model'):
+            inner = inner.model
+        if hasattr(inner, 'rope_deltas'):
+            inner.rope_deltas = None
+
         reference_ids = reference_ids.to(self.model.device)
         attention_mask = (reference_ids != self.tokenizer.pad_token_id).long()
-
         with torch.no_grad():
             forward_output = self.model(
                 input_ids=reference_ids,
                 attention_mask=attention_mask,
             )
         logits = forward_output.logits
-
         # Available generated positions may be < num_tokens for short sequences
         available = min(reference_ids.shape[1] - prompt_len, num_tokens)
         available = max(available, 0)
-
         gen_logits = logits[:, prompt_len - 1 : prompt_len + available - 1, :]
         logprobs_real = F.log_softmax(gen_logits, dim=-1)
-
         if available < num_tokens:
             batch_size = reference_ids.shape[0]
             pad_size = num_tokens - available
@@ -1051,7 +1058,6 @@ class Model:
             logprobs = torch.cat([logprobs_real, padding], dim=1)
         else:
             logprobs = logprobs_real
-
         return logprobs
 
     def compute_teacher_forced_logprobs_batched(
