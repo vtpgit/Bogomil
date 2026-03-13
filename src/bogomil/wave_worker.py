@@ -319,7 +319,8 @@ def _handle_full_eval(
     model.abliterate_wave(refusal_directions, frozen_weights)
 
     # Create evaluator with pre-computed baseline
-    evaluator = Evaluator(settings, model, skip_baseline=True)
+    evaluator = Evaluator(settings, model, skip_baseline=True, skip_refusal_count=True)
+    evaluator.base_refusals = cmd.get("base_refusals", len(evaluator.bad_prompts))
     evaluator.base_logprobs = base_logprobs
     if reference_data is not None:
         evaluator.reference_data = reference_data

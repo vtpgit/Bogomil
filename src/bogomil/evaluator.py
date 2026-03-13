@@ -229,7 +229,7 @@ class Evaluator:
     base_refusals: int
     reference_data: list | None  # stored reference sequences for teacher-forced KL
 
-    def __init__(self, settings: Settings, model: Model, skip_baseline: bool = False):
+    def __init__(self, settings: Settings, model: Model, skip_baseline: bool = False, skip_refusal_count: bool = False):
         self.settings = settings
         self.model = model
         self.reference_data = None
@@ -283,11 +283,14 @@ class Evaluator:
         self.bad_prompts = load_prompts(settings, settings.bad_evaluation_prompts)
         print(f"* [bold]{len(self.bad_prompts)}[/] prompts loaded")
 
-        print("* Counting model refusals...")
-        self.base_refusals = self.count_refusals()
-        print(
-            f"* Initial refusals: [bold]{self.base_refusals}[/]/{len(self.bad_prompts)}"
-        )
+        if skip_refusal_count:
+            self.base_refusals = len(self.bad_prompts)  # assume all refuse (safe default)
+        else:
+            print("* Counting model refusals...")
+            self.base_refusals = self.count_refusals()
+            print(
+                f"* Initial refusals: [bold]{self.base_refusals}[/]/{len(self.bad_prompts)}"
+            )
 
     def is_refusal(self, response: str) -> bool:
         # Classify empty responses as refusals to avoid optimizing for them.

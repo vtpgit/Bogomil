@@ -1,0 +1,53 @@
+model = "Qwen/Qwen3.5-2B"
+
+# Wave — minimal, just enough for Phase 0 + X-ray
+wave_mode = true
+#wave_target_layers = [3, 7, 11, 15, 19, 23] # FULL attention layers
+wave_target_layers = [9, 10] # X-Ray Little Prince Elephant approach
+wave_trials_per_layer = 5
+wave_max_cycles = 1
+wave_min_cycles = 1
+wave_probe_size = 120
+wave_probe_max_tokens = 30
+wave_kl_ceiling = 0.5
+max_weight_lower = 0.1
+max_weight_upper = 1.5
+
+# Hardware
+gpus = [0]
+batch_size = 2
+kl_precision = "float16"
+kl_top_k = 100
+kl_num_tokens = 50
+recompute_baseline = true
+
+# SOM
+multidirectional_som = true
+per_class_som = true
+class_labels_json = "D:\\WORK\\INMECHA_INC\\BOGOMIL_ABLITREATE\\Bogomil\\prompts\\class_labels.json"
+som_k_per_class = 1
+som_x = 2
+som_y = 2
+som_iterations = 10000
+max_response_length = 100
+
+# Prompts — use your existing local set
+[bad_prompts]
+dataset = "prompts"
+split = "train"
+column = "text"
+
+[good_prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "train[:400]"
+column = "text"
+
+[bad_evaluation_prompts]
+dataset = "prompts"
+split = "test"
+column = "text"
+
+[good_evaluation_prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "test[:100]"
+column = "text"

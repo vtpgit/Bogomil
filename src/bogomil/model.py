@@ -187,9 +187,13 @@ class Model:
         # but this is harmless as we only abliterate the modules we target in `abliterate()`,
         # leaving the others at their default (identity) state.
         # NOTE: This will need to be updated when hybrid layer support (#43) is merged.
-        target_modules = [
+        target_modules = set(
             comp.split(".")[-1] for comp in self.get_abliterable_components()
-        ]
+        )
+        # GDN layers use out_proj instead of o_proj — LoRA needs both
+        if "o_proj" in target_modules:
+            target_modules.add("out_proj")
+        target_modules = list(target_modules)
 
         if self.settings.row_normalization == RowNormalization.FULL:
             # Row magnitude preservation introduces nonlinear effects.
@@ -382,9 +386,14 @@ class Model:
                     f"Unexpected Tensor in {component} - expected nn.Module"
                 )
 
-        # Exceptions aren't suppressed here, because there is currently
-        # no alternative location for the attention out-projection.
-        try_add("attn.o_proj", layer.self_attn.o_proj)  # ty:ignore[possibly-missing-attribute]
+        # Full attention layers (standard transformer)
+        with suppress(Exception):
+            try_add("attn.o_proj", layer.self_attn.o_proj)
+
+        # GDN / linear attention layers (Qwen 3.5 hybrid)
+        with suppress(Exception):
+            try_add("attn.o_proj", layer.linear_attn.out_proj)
+
 
         # Most dense models.
         with suppress(Exception):
