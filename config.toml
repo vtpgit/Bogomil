@@ -12,7 +12,7 @@ model = "Qwen/Qwen3.5-2B"
 anneal_mode = true
 wave_target_layers = [9, 10]    # Main X_Ray
 anneal_max_rounds = 100
-anneal_initial_sigma = 0.2                      # slightly higher — model is resistant
+anneal_initial_sigma = 0.3                      # slightly higher — model is resistant
 anneal_sigma_decay = 0.85
 anneal_sigma_min = 0.01
 anneal_patience = 10
@@ -28,7 +28,7 @@ max_weight_upper = 1.5
 
 # ── Hardware ─────────────────────────────────────────────────────
 gpus = [0]
-batch_size = 16
+batch_size = 12
 kl_precision = "float16"
 kl_top_k = 100
 kl_num_tokens = 50

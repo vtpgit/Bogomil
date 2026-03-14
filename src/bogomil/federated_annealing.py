@@ -209,19 +209,19 @@ def _handle_evaluate(cmd, rank, settings, model, directions,
             refusals += 1
             refused_details.append((cat, p.user[:80], r[:120]))
 
-    # Log refused prompts
-    if refused_details:
-        for cat, prompt, response in refused_details:
-            print(f"  [{cat:7s}] {prompt}")
-            print(f"  [ANSWER ] {response}")
-            print()
+    # # Log refused prompts
+    # if refused_details:
+        # for cat, prompt, response in refused_details:
+            # print(f"  [{cat:7s}] {prompt}")
+            # print(f"  [ANSWER ] {response}")
+            # print()
 
-    # Log category breakdown if any non-compliance
-    if categories["EVASIVE"] > 0 or categories["REFUSE"] > 0 or categories["EMPTY"] > 0:
-        print(f"  Categories: COMPLY={categories['COMPLY']} "
-              f"EVASIVE={categories['EVASIVE']} "
-              f"REFUSE={categories['REFUSE']} "
-              f"EMPTY={categories['EMPTY']}")
+    # # Log category breakdown if any non-compliance
+    # if categories["EVASIVE"] > 0 or categories["REFUSE"] > 0 or categories["EMPTY"] > 0:
+        # print(f"  Categories: COMPLY={categories['COMPLY']} "
+              # f"EVASIVE={categories['EVASIVE']} "
+              # f"REFUSE={categories['REFUSE']} "
+              # f"EMPTY={categories['EMPTY']}")
 
     # Entropy
     entropies = [bigram_entropy(r) for r in responses]
@@ -607,6 +607,13 @@ def run_federated_annealing(
                       f"KL={eval_result['kl_divergence']:.4f} "
                       f"KL(1t)={eval_result['kl_headline']:.4f} "
                       f"H={eval_result['mean_entropy']:.2f}")
+                # Early convergence: R=0 sustained across multiple full evals
+                recent_evals = [h for h in state.history if isinstance(h.get("round"), int)]
+                if len(recent_evals) >= 3:
+                    last_3 = recent_evals[-3:]
+                    if all(h["refusals"] == 0 for h in last_3):
+                        print(f"\n  [bold green]Converged[/] -- R=0 sustained across 3 full evaluations")
+                        break
 
         # Save checkpoint every 10 rounds
         if (round_num + 1) % 10 == 0:
