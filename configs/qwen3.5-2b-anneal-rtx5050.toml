@@ -17,6 +17,13 @@ anneal_sigma_decay = 0.5
 anneal_sigma_min = 0.01
 anneal_patience = 3
 anneal_eval_interval = 10
+anneal_ar_probe = true
+anneal_ar_probe_tokens = 512
+anneal_ar_probe_top_k = 100
+anneal_ar_probe_window = 32
+anneal_ar_probe_slope_threshold = 0.001
+anneal_ar_probe_mean_threshold = 0.10
+anneal_ar_probe_seed = 42
 
 # ── Probe settings ───────────────────────────────────────────────
 wave_probe_size = 16

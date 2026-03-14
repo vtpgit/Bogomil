@@ -392,6 +392,51 @@ class OrchestrationEngine:
             torch.save(evaluator.valid_mask, str(self.artifact_dir / "valid_mask.pt"))
             print(f"* Validity mask saved")
 
+        # ── AR probe pre-generation (for annealing trajectory quality) ──
+        if self.settings.anneal_mode and self.settings.anneal_ar_probe:
+            print(f"\nGenerating autoregressive KL probe data...")
+            print(f"  Tokens: {self.settings.anneal_ar_probe_tokens}")
+            print(f"  Top-K: {self.settings.anneal_ar_probe_top_k}")
+            print(f"  Seed: {self.settings.anneal_ar_probe_seed}")
+
+            from .evaluator import AR_PROBE_PROMPTS, sparsify_logprobs
+            from .utils import Prompt as _Prompt
+
+            ar_prompts = [
+                _Prompt(system=self.settings.system_prompt, user=p)
+                for p in AR_PROBE_PROMPTS
+            ]
+            ar_num_tokens = self.settings.anneal_ar_probe_tokens
+            ar_top_k = self.settings.anneal_ar_probe_top_k
+
+            # Set fixed seed for deterministic base generation
+            torch.manual_seed(self.settings.anneal_ar_probe_seed)
+            torch.cuda.manual_seed_all(self.settings.anneal_ar_probe_seed)
+
+            # Generate reference trajectories + logprobs from the base model
+            # Reuses the model still in memory from Phase 0 (before cleanup)
+            ar_logprobs, ar_ref_data, ar_valid_mask = \
+                model.generate_reference_logprobs_batched(ar_prompts, ar_num_tokens)
+
+            # Sparsify for storage efficiency
+            ar_sparse = sparsify_logprobs(ar_logprobs, ar_top_k)
+
+            ar_probe_data = {
+                "reference_data": ar_ref_data,
+                "base_logprobs": ar_sparse,
+                "valid_mask": ar_valid_mask,
+                "num_tokens": ar_num_tokens,
+                "seed": self.settings.anneal_ar_probe_seed,
+                "prompts": AR_PROBE_PROMPTS,
+            }
+
+            torch.save(ar_probe_data, str(self.artifact_dir / "ar_probe_data.pt"))
+            print(f"* AR probe data saved ({len(ar_prompts)} prompts × "
+                  f"{ar_num_tokens} tokens)")
+
+            # Free immediately — workers will load their own copies
+            del ar_logprobs, ar_ref_data, ar_valid_mask, ar_sparse, ar_probe_data
+
         # Save serialized settings
         settings_dict = self.settings.model_dump()
         with open(str(self.artifact_dir / "settings.json"), "w") as f:

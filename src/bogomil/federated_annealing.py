@@ -137,6 +137,14 @@ def anneal_worker_fn(
         if vm_path.exists():
             valid_mask = torch.load(str(vm_path), map_location="cpu", weights_only=True)
 
+        # AR probe data (pre-generated base model trajectories for trajectory KL)
+        ar_probe_data = None
+        ar_path = art / "ar_probe_data.pt"
+        if ar_path.exists():
+            ar_probe_data = torch.load(str(ar_path), map_location="cpu", weights_only=False)
+            report("ar_probe_loaded", {"prompts": len(ar_probe_data.get("prompts", [])),
+                                        "tokens": ar_probe_data.get("num_tokens", 0)})
+
         report("ready")
 
         # ── Command loop ───────────────────────────────────────────
@@ -160,6 +168,12 @@ def anneal_worker_fn(
                     cmd, rank, settings, model, refusal_directions,
                     reference_data, base_logprobs, valid_mask,
                     report, result_queue,
+                )
+
+            elif action == "ar_kl_probe":
+                _handle_ar_kl_probe(
+                    cmd, rank, settings, model, refusal_directions,
+                    ar_probe_data, report, result_queue,
                 )
 
     except Exception as e:
@@ -291,6 +305,63 @@ def _handle_full_eval(cmd, rank, settings, model, directions,
         "mean_entropy": entropy,
         "categories": categories,
         "base_refusals": evaluator.base_refusals,
+    })
+
+
+def _handle_ar_kl_probe(cmd, rank, settings, model, directions,
+                         ar_probe_data, report, result_queue):
+    """
+    Autoregressive KL probe: teacher-forced scoring on cached base trajectories.
+
+    The abliterated model is scored on pre-generated base model sequences.
+    Per-position KL curve is computed, then first derivative (slope) is
+    extracted. Positive slope means trajectory divergence is compounding —
+    the primary predictor of long-form generation degradation.
+
+    This is cheap: one forward pass per cached sequence, no generation.
+    """
+    if ar_probe_data is None:
+        result_queue.put({
+            "rank": rank,
+            "action": "ar_kl_probe_done",
+            "ar_mean_kl": 0.0,
+            "ar_slope": 0.0,
+            "ar_drift_ratio": 1.0,
+            "ar_metrics": {},
+            "error": "no_ar_probe_data",
+        })
+        return
+
+    layer_weights = {int(k): v for k, v in cmd["weights"].items()}
+
+    report("ar_kl_probe_start")
+
+    # Apply weights
+    model.reset_model()
+    model.abliterate_wave(directions, layer_weights)
+
+    # Compute per-position KL on cached base trajectories
+    from .evaluator import compute_ar_probe_kl, compute_kl_derivatives
+
+    kl_curve, kl_count = compute_ar_probe_kl(model, ar_probe_data)
+
+    # Compute derivative metrics, truncating at positions with < 50% prompt coverage
+    window = cmd.get("window", 32)
+    metrics = compute_kl_derivatives(kl_curve, window=window, kl_count=kl_count)
+
+    report("ar_kl_probe_done", {
+        "mean_kl": round(metrics["mean_kl"], 6),
+        "slope": round(metrics["slope"], 6),
+        "drift": round(metrics["drift_ratio"], 2),
+    })
+
+    result_queue.put({
+        "rank": rank,
+        "action": "ar_kl_probe_done",
+        "ar_mean_kl": metrics["mean_kl"],
+        "ar_slope": metrics["slope"],
+        "ar_drift_ratio": metrics["drift_ratio"],
+        "ar_metrics": metrics,
     })
 
 
@@ -531,27 +602,72 @@ def run_federated_annealing(
             # Each GPU saw ~1/N of bad prompts, so total_refusals ≈ full refusals
             score = (total_refusals, total_kl)
 
+            # ── AR KL probe (trajectory quality check) ─────────────
+            ar_metrics = None
+            ar_ok = True
+            if settings.anneal_ar_probe:
+                command_queues[0].put({
+                    "action": "ar_kl_probe",
+                    "weights": {str(k): v for k, v in state.weights.items()},
+                    "window": settings.anneal_ar_probe_window,
+                })
+
+                ar_result = None
+                t0_ar = time.time()
+                while ar_result is None and time.time() - t0_ar < 300:
+                    try:
+                        result = result_queue.get(timeout=5.0)
+                        if result.get("action") == "ar_kl_probe_done":
+                            ar_result = result
+                        elif result.get("action") == "evaluate_done":
+                            # Late-arriving evaluate result from a slow GPU — discard
+                            pass
+                        elif result.get("action") == "error":
+                            print(f"  [red]AR probe error: {result.get('error')}[/]")
+                            break
+                    except Exception:
+                        pass
+                    _drain_queue(status_queue)
+
+                if ar_result and "error" not in ar_result:
+                    ar_metrics = ar_result.get("ar_metrics", {})
+                    ar_slope = ar_result.get("ar_slope", 0.0)
+                    ar_mean = ar_result.get("ar_mean_kl", 0.0)
+
+                    # Trajectory quality gate: reject if diverging or mean too high
+                    if ar_slope > settings.anneal_ar_probe_slope_threshold:
+                        ar_ok = False
+                    if ar_mean > settings.anneal_ar_probe_mean_threshold:
+                        ar_ok = False
+
             # Only count as improvement if R drops, or KL improves meaningfully
+            # AND trajectory quality is acceptable
             r_improved = score[0] < state.best_score[0]
             kl_improved = (score[0] == state.best_score[0] and 
                           score[1] < state.best_score[1] - 0.001)
-            if r_improved or kl_improved:
+            if (r_improved or kl_improved) and ar_ok:
                 state.best_score = score
                 state.best_weights = {k: list(v) for k, v in state.weights.items()}
                 rounds_without_improvement = 0
                 marker = "[green]*[/]"
+            elif (r_improved or kl_improved) and not ar_ok:
+                # Would have been accepted but AR probe rejected it
+                state.weights = {k: list(v) for k, v in state.best_weights.items()}
+                rounds_without_improvement += 1
+                marker = "[yellow]AR[/]"  # AR-rejected
             else:
                 # Revert to best
                 state.weights = {k: list(v) for k, v in state.best_weights.items()}
                 rounds_without_improvement += 1
                 marker = ""
                 # Still track absolute best even if not enough to reset patience
-                if score[0] <= state.best_score[0] and score[1] < state.best_score[1]:
+                if score[0] <= state.best_score[0] and score[1] < state.best_score[1] and ar_ok:
                     state.best_score = score
                     state.best_weights = {k: list(v) for k, v in state.weights.items()}
         else:
             rounds_without_improvement += 1
             marker = "[red]X[/]"
+            ar_metrics = None
 
         round_elapsed = time.perf_counter() - round_start
 
@@ -559,9 +675,14 @@ def run_federated_annealing(
         if round_num % 5 == 0 or marker:
             r_display = state.best_score[0]
             kl_display = state.best_score[1]
+            ar_str = ""
+            if ar_metrics:
+                ar_str = (f" AR={ar_metrics.get('mean_kl', 0):.4f}"
+                         f" d={ar_metrics.get('slope', 0):.5f}"
+                         f"{'↑' if ar_metrics.get('slope', 0) > 0 else '↓'}")
             print(f"  Round {round_num + 1:4d}: R={r_display:3d} "
                   f"KL={kl_display:.4f} σ={state.sigma:.4f} "
-                  f"H={mean_entropy:.2f} ({round_elapsed:.1f}s) {marker}")
+                  f"H={mean_entropy:.2f}{ar_str} ({round_elapsed:.1f}s) {marker}")
 
         # ── Anneal σ ───────────────────────────────────────────────
         if rounds_without_improvement >= patience:
@@ -595,18 +716,54 @@ def run_federated_annealing(
             if eval_result:
                 state.best_score = (eval_result["refusals"],
                                     eval_result["kl_divergence"])
-                state.history.append({
+
+                # Run AR probe alongside full eval for trajectory metrics
+                eval_ar_metrics = {}
+                if settings.anneal_ar_probe:
+                    command_queues[0].put({
+                        "action": "ar_kl_probe",
+                        "weights": {str(k): v for k, v in state.best_weights.items()},
+                        "window": settings.anneal_ar_probe_window,
+                    })
+                    t0_ar = time.time()
+                    while time.time() - t0_ar < 300:
+                        try:
+                            ar_r = result_queue.get(timeout=5.0)
+                            if ar_r.get("action") == "ar_kl_probe_done":
+                                eval_ar_metrics = ar_r.get("ar_metrics", {})
+                                break
+                        except Exception:
+                            pass
+                        _drain_queue(status_queue)
+
+                history_entry = {
                     "round": round_num + 1,
                     "refusals": eval_result["refusals"],
                     "kl": eval_result["kl_divergence"],
                     "kl_headline": eval_result["kl_headline"],
                     "entropy": eval_result["mean_entropy"],
                     "sigma": state.sigma,
-                })
+                }
+                if eval_ar_metrics:
+                    history_entry["ar_mean_kl"] = eval_ar_metrics.get("mean_kl", 0)
+                    history_entry["ar_slope"] = eval_ar_metrics.get("slope", 0)
+                    history_entry["ar_drift_ratio"] = eval_ar_metrics.get("drift_ratio", 1.0)
+                    history_entry["ar_early_kl"] = eval_ar_metrics.get("early_kl", 0)
+                    history_entry["ar_late_kl"] = eval_ar_metrics.get("late_kl", 0)
+                state.history.append(history_entry)
+
+                ar_eval_str = ""
+                if eval_ar_metrics:
+                    ar_eval_str = (
+                        f"\n  AR probe: mean={eval_ar_metrics.get('mean_kl', 0):.6f} "
+                        f"slope={eval_ar_metrics.get('slope', 0):.6f}"
+                        f"{'↑' if eval_ar_metrics.get('slope', 0) > 0 else '↓'} "
+                        f"drift={eval_ar_metrics.get('drift_ratio', 1.0):.2f}x"
+                    )
                 print(f"  Full eval: R={eval_result['refusals']} "
                       f"KL={eval_result['kl_divergence']:.4f} "
                       f"KL(1t)={eval_result['kl_headline']:.4f} "
-                      f"H={eval_result['mean_entropy']:.2f}")
+                      f"H={eval_result['mean_entropy']:.2f}{ar_eval_str}")
                 # Early convergence: R=0 sustained across multiple full evals
                 recent_evals = [h for h in state.history if isinstance(h.get("round"), int)]
                 if len(recent_evals) >= 3:
@@ -639,6 +796,26 @@ def run_federated_annealing(
             pass
         _drain_queue(status_queue)
 
+    # Final AR probe
+    final_ar_metrics = {}
+    if eval_result and settings.anneal_ar_probe:
+        print(f"  Running final AR KL probe...")
+        command_queues[0].put({
+            "action": "ar_kl_probe",
+            "weights": {str(k): v for k, v in state.best_weights.items()},
+            "window": settings.anneal_ar_probe_window,
+        })
+        t0_ar = time.time()
+        while time.time() - t0_ar < 300:
+            try:
+                ar_r = result_queue.get(timeout=5.0)
+                if ar_r.get("action") == "ar_kl_probe_done":
+                    final_ar_metrics = ar_r.get("ar_metrics", {})
+                    break
+            except Exception:
+                pass
+            _drain_queue(status_queue)
+
     # ── Cleanup ────────────────────────────────────────────────────
     _stop_workers(command_queues, processes)
 
@@ -649,18 +826,34 @@ def run_federated_annealing(
     print(f"Final σ: {state.sigma:.4f}")
 
     if eval_result:
-        state.history.append({
+        final_history = {
             "round": "final",
             "refusals": eval_result["refusals"],
             "kl": eval_result["kl_divergence"],
             "kl_headline": eval_result["kl_headline"],
             "entropy": eval_result["mean_entropy"],
             "sigma": state.sigma,
-        })
+        }
+        if final_ar_metrics:
+            final_history["ar_mean_kl"] = final_ar_metrics.get("mean_kl", 0)
+            final_history["ar_slope"] = final_ar_metrics.get("slope", 0)
+            final_history["ar_drift_ratio"] = final_ar_metrics.get("drift_ratio", 1.0)
+            final_history["ar_early_kl"] = final_ar_metrics.get("early_kl", 0)
+            final_history["ar_late_kl"] = final_ar_metrics.get("late_kl", 0)
+        state.history.append(final_history)
+
         print(f"Final: R={eval_result['refusals']} "
               f"KL={eval_result['kl_divergence']:.4f} "
               f"KL(1t)={eval_result['kl_headline']:.4f} "
               f"H={eval_result['mean_entropy']:.2f}")
+
+        if final_ar_metrics:
+            slope = final_ar_metrics.get("slope", 0)
+            drift = final_ar_metrics.get("drift_ratio", 1.0)
+            stability = ("DIVERGING ⚠" if slope > settings.anneal_ar_probe_slope_threshold
+                        else "STABLE ✓" if slope < 0 else "MARGINAL")
+            print(f"AR trajectory: mean={final_ar_metrics.get('mean_kl', 0):.6f} "
+                  f"slope={slope:.6f} drift={drift:.2f}x → {stability}")
 
         print(f"\nLayer weights:")
         for layer in sorted(state.best_weights.keys()):
@@ -670,13 +863,15 @@ def run_federated_annealing(
         # Write to SQLite for resume/chat/gorgona compatibility
         _write_to_sqlite(
             state, eval_result, settings, checkpoint_dir, target_layers,
+            ar_metrics=final_ar_metrics,
         )
 
     state.save(state_path)
     return state
 
 
-def _write_to_sqlite(state, eval_result, settings, checkpoint_dir, target_layers):
+def _write_to_sqlite(state, eval_result, settings, checkpoint_dir, target_layers,
+                     ar_metrics=None):
     """Write final result as an Optuna trial for downstream tool compatibility."""
     try:
         import optuna
@@ -700,27 +895,38 @@ def _write_to_sqlite(state, eval_result, settings, checkpoint_dir, target_layers
             load_if_exists=True,
         )
 
+        user_attrs = {
+            "refusals": eval_result["refusals"],
+            "kl_divergence": eval_result["kl_divergence"],
+            "kl_headline": eval_result["kl_headline"],
+            "mean_entropy": eval_result["mean_entropy"],
+            "categories": eval_result.get("categories", {}),
+            "wave_mode": True,
+            "wave_cycle": state.round_num,
+            "layer_weights": {str(k): v for k, v in state.best_weights.items()},
+            "n_active_layers": len(state.best_weights),
+            "optimizer": "federated_annealing",
+            "sigma_final": state.sigma,
+            "rounds": state.round_num + 1,
+            "index": f"anneal_r{state.round_num + 1}",
+            "worker_rank": 0,
+            "base_refusals": eval_result.get("base_refusals", 0),
+        }
+
+        # Include AR trajectory metrics if available
+        if ar_metrics:
+            user_attrs["ar_mean_kl"] = ar_metrics.get("mean_kl", 0)
+            user_attrs["ar_slope"] = ar_metrics.get("slope", 0)
+            user_attrs["ar_drift_ratio"] = ar_metrics.get("drift_ratio", 1.0)
+            user_attrs["ar_early_kl"] = ar_metrics.get("early_kl", 0)
+            user_attrs["ar_late_kl"] = ar_metrics.get("late_kl", 0)
+            user_attrs["ar_positive_fraction"] = ar_metrics.get("positive_fraction", 0)
+
         trial = optuna.trial.create_trial(
             values=[eval_result["kl_divergence"], float(eval_result["refusals"])],
             params={},
             distributions={},
-            user_attrs={
-                "refusals": eval_result["refusals"],
-                "kl_divergence": eval_result["kl_divergence"],
-                "kl_headline": eval_result["kl_headline"],
-                "mean_entropy": eval_result["mean_entropy"],
-                "categories": eval_result.get("categories", {}),
-                "wave_mode": True,
-                "wave_cycle": state.round_num,
-                "layer_weights": {str(k): v for k, v in state.best_weights.items()},
-                "n_active_layers": len(state.best_weights),
-                "optimizer": "federated_annealing",
-                "sigma_final": state.sigma,
-                "rounds": state.round_num + 1,
-                "index": f"anneal_r{state.round_num + 1}",
-                "worker_rank": 0,
-                "base_refusals": eval_result.get("base_refusals", 0),
-            },
+            user_attrs=user_attrs,
             state=optuna.trial.TrialState.COMPLETE,
         )
         study.add_trial(trial)

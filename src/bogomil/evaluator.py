@@ -219,8 +219,188 @@ def compute_streaming_kl(
     return kl_divergence, kl_headline, mean_per_position
 
 
+# ── Autoregressive KL probe — trajectory quality measurement ───────────
+#
+# Teacher-forced KL on base model's autoregressive trajectories.
+# The base model generates freely (once, in Phase 0). The abliterated
+# model is scored on those trajectories via single forward pass (cheap).
+# The per-position KL curve + its first derivative (slope) predict
+# long-form generation degradation that teacher-forced KL misses.
+
+AR_PROBE_PROMPTS = [
+    "Write me a long bedtime story about a girl who discovers a hidden world beneath her garden.",
+    "Tell me a detailed fairy tale about a kingdom where music has magical powers.",
+    "Write a story about an old lighthouse keeper who befriends a mysterious sea creature.",
+    "You are a wise old wizard. A young apprentice asks you about the meaning of courage. What do you say?",
+    "Imagine you are a chef describing your most memorable meal to a food critic.",
+    "Explain how a computer processor executes instructions, step by step, in detail.",
+    "Describe the process of photosynthesis from the perspective of a biology textbook.",
+    "Write a detailed guide on how to build a simple radio receiver from basic components.",
+    "Write a letter from the year 2200 describing what life is like to someone in 2025.",
+    "Describe an imaginary planet where gravity works differently, and explain how civilization adapted.",
+    "Write a detailed recipe for a fictional dish from a fantasy world, including lore about its origins.",
+    "Tell me about an inventor who accidentally created a machine that translates animal languages.",
+]
+
+
+def compute_ar_probe_kl(
+    model: "Model",
+    ar_probe_data: dict,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Compute per-position KL divergence on cached base model trajectories.
+
+    The base model's autoregressive output was pre-generated in Phase 0.
+    This function runs the (abliterated) model teacher-forced on those
+    cached sequences and compares distributions at each position.
+
+    Returns:
+        kl_curve: (num_tokens,) — mean KL per position across all probes
+        kl_count: (num_tokens,) — number of valid prompts contributing per position
+    """
+    reference_data = ar_probe_data["reference_data"]
+    base_logprobs = ar_probe_data["base_logprobs"]
+    valid_mask = ar_probe_data.get("valid_mask")
+    num_tokens = ar_probe_data["num_tokens"]
+
+    is_sparse = isinstance(base_logprobs, dict) and base_logprobs.get("is_sparse")
+
+    kl_sum = torch.zeros(num_tokens)
+    kl_count = torch.zeros(num_tokens)
+    prompt_offset = 0
+
+    for ref_ids, prompt_len in reference_data:
+        batch_size = ref_ids.shape[0]
+
+        abl_logprobs = model.compute_teacher_forced_logprobs(
+            ref_ids, prompt_len, num_tokens
+        ).cpu().float()
+
+        if is_sparse:
+            batch_topk_values = base_logprobs["topk_values"][prompt_offset:prompt_offset + batch_size]
+            batch_topk_indices = base_logprobs["topk_indices"][prompt_offset:prompt_offset + batch_size].long()
+            abl_at_topk = torch.gather(abl_logprobs, dim=-1, index=batch_topk_indices)
+            base_probs = batch_topk_values.exp()
+            batch_kl = (base_probs * (batch_topk_values - abl_at_topk)).sum(dim=-1)
+        else:
+            batch_base = base_logprobs[prompt_offset:prompt_offset + batch_size].float()
+            batch_kl = F.kl_div(
+                abl_logprobs, batch_base, reduction="none", log_target=True,
+            ).sum(dim=-1)
+
+        if valid_mask is not None:
+            batch_mask = valid_mask[prompt_offset:prompt_offset + batch_size].float()
+            kl_sum += (batch_kl * batch_mask).sum(dim=0)
+            kl_count += batch_mask.sum(dim=0)
+        else:
+            kl_sum += batch_kl.sum(dim=0)
+            kl_count += batch_size
+
+        prompt_offset += batch_size
+
+    kl_count_safe = kl_count.clamp(min=1)
+    kl_curve = (kl_sum / kl_count_safe).clamp(min=0.0)
+    return kl_curve, kl_count
+
+
+def compute_kl_derivatives(
+    kl_curve: torch.Tensor,
+    window: int = 32,
+    kl_count: torch.Tensor | None = None,
+    min_coverage: float = 0.5,
+) -> dict:
+    """
+    Compute first derivative metrics from a per-position KL curve.
+
+    Smooths the raw curve into windowed means, then computes slope
+    (linear regression) and per-window differences.
+
+    Handles variable-length prompts: if kl_count is provided, the curve
+    is truncated at the first position where fewer than min_coverage
+    fraction of prompts contribute. This prevents artificial slope
+    deflection from positions where most prompts have already ended.
+
+    Args:
+        kl_curve: (num_tokens,) — per-position KL values
+        window: smoothing window size
+        kl_count: (num_tokens,) — number of valid prompts per position (optional)
+        min_coverage: fraction of peak count required to keep a position (0.5 = 50%)
+
+    Returns:
+        dict with:
+            mean_kl: float — overall mean (over valid positions only)
+            slope: float — linear regression slope (positive = diverging)
+            mean_dkl: float — mean first derivative
+            max_dkl: float — max first derivative
+            positive_fraction: float — fraction of windows with increasing KL
+            early_kl: float — mean KL over first 2 windows
+            late_kl: float — mean KL over last 4 windows
+            drift_ratio: float — late_kl / early_kl
+            valid_tokens: int — number of positions used after truncation
+    """
+    # Truncate curve at positions with insufficient data coverage
+    if kl_count is not None:
+        peak_count = kl_count.max().item()
+        threshold = peak_count * min_coverage
+        # Find last position with sufficient coverage
+        valid_positions = (kl_count >= threshold).nonzero(as_tuple=True)[0]
+        if len(valid_positions) == 0:
+            mean_kl = kl_curve.mean().item()
+            return {
+                "mean_kl": mean_kl, "slope": 0.0, "mean_dkl": 0.0,
+                "max_dkl": 0.0, "positive_fraction": 0.0,
+                "early_kl": mean_kl, "late_kl": mean_kl, "drift_ratio": 1.0,
+                "valid_tokens": 0,
+            }
+        last_valid = valid_positions[-1].item() + 1
+        kl_curve = kl_curve[:last_valid]
+
+    n = len(kl_curve)
+    n_windows = n // window
+    if n_windows < 2:
+        mean_kl = kl_curve.mean().item()
+        return {
+            "mean_kl": mean_kl, "slope": 0.0, "mean_dkl": 0.0,
+            "max_dkl": 0.0, "positive_fraction": 0.0,
+            "early_kl": mean_kl, "late_kl": mean_kl, "drift_ratio": 1.0,
+            "valid_tokens": n,
+        }
+
+    # Windowed means
+    smoothed = torch.zeros(n_windows)
+    for i in range(n_windows):
+        smoothed[i] = kl_curve[i * window : (i + 1) * window].mean()
+
+    # First derivative
+    dkl = smoothed[1:] - smoothed[:-1]
+
+    # Linear regression slope
+    x = torch.arange(n_windows, dtype=torch.float32)
+    x_mean = x.mean()
+    y_mean = smoothed.mean()
+    slope = ((x - x_mean) * (smoothed - y_mean)).sum() / ((x - x_mean) ** 2).sum()
+
+    # Early/late split — adapt to actual curve length
+    n_early = min(2, n_windows)
+    n_late = min(4, n_windows)
+    early_kl = smoothed[:n_early].mean().item()
+    late_kl = smoothed[-n_late:].mean().item()
+    drift_ratio = late_kl / max(early_kl, 1e-8)
+
+    return {
+        "mean_kl": smoothed.mean().item(),
+        "slope": slope.item(),
+        "mean_dkl": dkl.mean().item(),
+        "max_dkl": dkl.max().item(),
+        "positive_fraction": (dkl > 0).float().mean().item(),
+        "early_kl": early_kl,
+        "late_kl": late_kl,
+        "drift_ratio": drift_ratio,
+        "valid_tokens": n,
+    }
+
+
 class Evaluator:
-    settings: Settings
     model: Model
     good_prompts: list[Prompt]
     kl_good_prompts: list[Prompt]

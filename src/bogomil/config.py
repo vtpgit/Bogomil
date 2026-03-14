@@ -407,6 +407,18 @@ class Settings(BaseSettings):
     anneal_patience: int = 10           # rounds without improvement before σ decay
     anneal_eval_interval: int = 10      # full eval every N rounds
 
+    # Autoregressive KL probe — long-form trajectory quality measurement
+    # Pre-generates 512-token base model trajectories in Phase 0 (once).
+    # Each annealing round: teacher-forced pass on cached trajectories (cheap).
+    # Computes KL curve + first derivative (slope) to detect trajectory drift.
+    anneal_ar_probe: bool = True                    # enable AR KL probes during annealing
+    anneal_ar_probe_tokens: int = 512               # generation length for base model probes
+    anneal_ar_probe_top_k: int = 100                # top-K for sparse logprobs
+    anneal_ar_probe_window: int = 32                # smoothing window for derivatives
+    anneal_ar_probe_slope_threshold: float = 0.001  # reject if slope > this
+    anneal_ar_probe_mean_threshold: float = 0.10    # reject if mean AR KL > this
+    anneal_ar_probe_seed: int = 42                  # fixed seed for deterministic base generation
+
     gpus: list[int] | None = Field(
         default=None,
         description=(
