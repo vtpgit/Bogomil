@@ -180,6 +180,12 @@ def anneal_worker_fn(
                     ar_probe_data, report, result_queue,
                 )
 
+            elif action == "classify_prompts":
+                _handle_classify_prompts(
+                    cmd, rank, settings, model, refusal_directions,
+                    report, result_queue,
+                )
+
     except Exception as e:
         tb = traceback.format_exc()
         status_queue.put({"rank": rank, "gpu": gpu, "msg": "error",
@@ -393,6 +399,51 @@ def _handle_ar_kl_probe(cmd, rank, settings, model, directions,
     })
 
 
+def _handle_classify_prompts(cmd, rank, settings, model, directions,
+                              report, result_queue):
+    """
+    Classify all prompts as pass/fail with given weights.
+
+    Used by ES mode to maintain refusing/complying bowls for stratified dealing.
+    Runs all bad prompts through generation + classification, returns
+    per-prompt boolean (True = refused) and total refusal count.
+    This is the ground truth — no scaling, no estimation.
+    """
+    layer_weights = {int(k): v for k, v in cmd["weights"].items()}
+    probe_data = cmd["probes"]
+    probes = [Prompt(**p) for p in probe_data]
+
+    orig_len = settings.max_response_length
+    settings.max_response_length = cmd.get("max_tokens", 30)
+
+    report("classify_start", {"n_prompts": len(probes)})
+
+    model.reset_model()
+    model.abliterate_wave(directions, layer_weights)
+    responses = model.get_responses_batched(probes, skip_special_tokens=True)
+
+    from .evaluator import Evaluator as _Ev
+    _temp = _Ev.__new__(_Ev)
+    _temp.settings = settings
+
+    per_prompt_refused = []
+    for resp in responses:
+        cat = _temp.classify_response(resp)
+        per_prompt_refused.append(cat in ("REFUSE", "EVASIVE", "EMPTY"))
+
+    settings.max_response_length = orig_len
+
+    refusals = sum(per_prompt_refused)
+    report("classify_done", {"refusals": refusals, "total": len(probes)})
+
+    result_queue.put({
+        "rank": rank,
+        "action": "classify_done",
+        "per_prompt_refused": per_prompt_refused,
+        "refusals": refusals,
+    })
+
+
 def perturb(weights_flat: list[float], sigma: float,
             lower: float = 0.0, upper: float = 1.5) -> list[float]:
     """Perturb all weights with Gaussian noise, clamped to bounds."""
@@ -499,6 +550,138 @@ def generate_es_candidates(
             candidates.append(perturb(best_flat, sigma, lower, upper))
 
     return candidates[:population_size]
+
+
+def deal_stratified(
+    bad_prompts: list[Prompt],
+    refusing_indices: set[int],
+    n_candidates: int,
+    prompts_per_candidate: int,
+    canary_prompts: list[Prompt],
+    refusal_persistence: dict[int, int] | None = None,
+    persistence_threshold: int = 3,
+) -> list[tuple[list[Prompt], list[bool]]]:
+    """
+    Deal prompts to candidates using persistence-aware stratified bowls.
+
+    Three tiers:
+      1. Persistent refusers (refused >= persistence_threshold consecutive rounds):
+         Replicated to ALL candidates. These are the hardest prompts —
+         maximum selection pressure ensures the optimizer focuses on them.
+
+      2. Recent refusers (refused 1 to threshold-1 rounds):
+         Dealt with priority. If refusing prompts are scarce, replicate
+         to ensure at least 1/3 of each candidate's hand is hard prompts.
+         This prevents candidates from getting lucky on easy-only draws.
+
+      3. Complying prompts:
+         Fill remaining slots, round-robin, no repeats within a round.
+
+    The 1/3 minimum hard floor ensures no candidate ever sees fewer than
+    prompts_per_candidate // 3 refusing prompts (if that many exist).
+
+    Args:
+        bad_prompts: all bad prompts
+        refusing_indices: set of indices currently refusing
+        n_candidates: number of candidates to deal to
+        prompts_per_candidate: prompts per candidate hand
+        canary_prompts: good prompts appended to each hand
+        refusal_persistence: {prompt_idx: consecutive_refusal_count}
+        persistence_threshold: rounds before a prompt becomes "persistent"
+
+    Returns:
+        list of (probes, is_bad) tuples, one per candidate.
+    """
+    n_total = len(bad_prompts)
+    if refusal_persistence is None:
+        refusal_persistence = {}
+
+    # ── Classify refusing prompts into persistent and recent ──────
+    persistent = []   # refused >= threshold rounds → replicate to ALL
+    recent = []       # refused 1 to threshold-1 rounds → priority deal
+    for idx in range(n_total):
+        if idx in refusing_indices:
+            rounds_refused = refusal_persistence.get(idx, 1)
+            if rounds_refused >= persistence_threshold:
+                persistent.append(idx)
+            else:
+                recent.append(idx)
+    complying = [i for i in range(n_total) if i not in refusing_indices]
+
+    random.shuffle(persistent)
+    random.shuffle(recent)
+    random.shuffle(complying)
+
+    # ── Build each candidate's hand ───────────────────────────────
+    candidate_indices: list[list[int]] = [[] for _ in range(n_candidates)]
+
+    # Tier 1: persistent refusers → replicate to ALL candidates
+    for cand in range(n_candidates):
+        for idx in persistent:
+            if len(candidate_indices[cand]) < prompts_per_candidate:
+                candidate_indices[cand].append(idx)
+
+    # Tier 2: recent refusers → ensure minimum 1/3 hard prompts
+    # Calculate how many refusing prompts each candidate needs
+    min_hard = max(1, prompts_per_candidate // 3)
+
+    for cand in range(n_candidates):
+        current_hard = len(candidate_indices[cand])  # from persistent
+        needed = max(0, min_hard - current_hard)
+        remaining_capacity = prompts_per_candidate - len(candidate_indices[cand])
+        n_add = min(needed, remaining_capacity, len(recent))
+
+        if n_add > 0 and len(recent) <= n_add * n_candidates:
+            # Few recent refusers — replicate to all candidates
+            for idx in recent:
+                if (len(candidate_indices[cand]) < prompts_per_candidate and
+                        idx not in candidate_indices[cand]):
+                    candidate_indices[cand].append(idx)
+        elif n_add > 0:
+            # Enough recent refusers — deal round-robin
+            pass  # handled below
+
+    # Deal remaining recent refusers round-robin to candidates with capacity
+    recent_remaining = [idx for idx in recent
+                        if not all(idx in candidate_indices[c] for c in range(n_candidates))]
+    random.shuffle(recent_remaining)
+    recent_pos = 0
+    for cand in range(n_candidates):
+        current_hard = sum(1 for idx in candidate_indices[cand] if idx in refusing_indices)
+        needed = max(0, min_hard - current_hard)
+        remaining_capacity = prompts_per_candidate - len(candidate_indices[cand])
+        n_fill = min(needed, remaining_capacity)
+        while n_fill > 0 and recent_pos < len(recent_remaining):
+            idx = recent_remaining[recent_pos]
+            if idx not in candidate_indices[cand]:
+                candidate_indices[cand].append(idx)
+                n_fill -= 1
+            recent_pos += 1
+
+    # Tier 3: fill remaining slots with complying prompts, round-robin
+    complying_pos = 0
+    for cand in range(n_candidates):
+        remaining = prompts_per_candidate - len(candidate_indices[cand])
+        for _ in range(remaining):
+            if complying_pos < len(complying):
+                candidate_indices[cand].append(complying[complying_pos])
+                complying_pos += 1
+            else:
+                # Ran out of complying prompts — wrap around
+                complying_pos = 0
+                if complying:
+                    candidate_indices[cand].append(complying[complying_pos])
+                    complying_pos += 1
+
+    # Build (probes, is_bad) for each candidate
+    result = []
+    for indices in candidate_indices:
+        cand_prompts = [bad_prompts[i] for i in indices]
+        probes = cand_prompts + list(canary_prompts)
+        is_bad = [True] * len(cand_prompts) + [False] * len(canary_prompts)
+        result.append((probes, is_bad))
+
+    return result
 
 
 def run_federated_annealing(
@@ -647,6 +830,22 @@ def run_federated_annealing(
         print(f"    GPUs: {n_workers} → {math.ceil(pop_size / n_workers)} waves/round")
         # Initialize ES population from saved state or from best weights
         es_population = state.population or []
+        # Bowl state: track which prompts are still refusing
+        # Initially all prompts are assumed refusing (worst case)
+        # Updated after each round via ground-truth classification
+        es_refusing_indices = set(range(len(bad_prompts)))
+        # Per-prompt refusal persistence: tracks consecutive rounds each prompt
+        # has been refused. Persistent refusers (3+ rounds) get replicated to
+        # ALL candidates for maximum selection pressure.
+        es_refusal_persistence: dict[int, int] = {}
+        full_deal = (prompts_per_cand * pop_size >= len(bad_prompts))
+        if full_deal:
+            print(f"    Full coverage: {pop_size}×{prompts_per_cand}={pop_size*prompts_per_cand}"
+                  f" ≥ {len(bad_prompts)} prompts → stratified dealing, "
+                  f"per-round classification")
+        else:
+            print(f"    Partial coverage: {pop_size}×{prompts_per_cand}={pop_size*prompts_per_cand}"
+                  f" < {len(bad_prompts)} prompts → priority dealing from refusing bowl")
     else:
         print(f"  Strategy: Simulated Annealing (single chain)")
         es_population = None
@@ -674,6 +873,7 @@ def run_federated_annealing(
     for round_num in range(state.round_num, max_rounds):
         state.round_num = round_num
         round_start = time.perf_counter()
+        t_classify_start = t_classify_end = round_start  # overwritten by ES classify step
 
         if strategy == "es":
             # ── ES: generate population, evaluate in waves, rank, select ──
@@ -691,7 +891,14 @@ def run_federated_annealing(
             )
 
             # Evaluate candidates in waves across available GPUs
-            # Each candidate gets a random sample of bad prompts + canaries
+            # Stratified dealing: refusing prompts distributed first
+            candidate_deals = deal_stratified(
+                bad_prompts, es_refusing_indices,
+                n_candidates=pop_size,
+                prompts_per_candidate=prompts_per_cand,
+                canary_prompts=canary_prompts,
+                refusal_persistence=es_refusal_persistence,
+            )
             candidate_results = []  # list of (candidate_flat, result_dict)
 
             for wave_start in range(0, len(candidates), n_workers):
@@ -699,19 +906,15 @@ def run_federated_annealing(
                 wave_size = len(wave)
 
                 for i, cand_flat in enumerate(wave):
-                    # Random prompt sample per candidate
-                    cand_bad = random.sample(
-                        bad_prompts, min(prompts_per_cand, len(bad_prompts))
-                    )
-                    cand_probes = cand_bad + canary_prompts
-                    is_bad = [True] * len(cand_bad) + [False] * len(canary_prompts)
+                    cand_idx = wave_start + i
+                    probes, is_bad = candidate_deals[cand_idx]
 
                     cand_weights = flat_to_weights_dict(cand_flat, target_layers, n_dirs)
 
                     command_queues[i].put({
                         "action": "evaluate",
                         "weights": {str(k): v for k, v in cand_weights.items()},
-                        "probes": [{"system": p.system, "user": p.user} for p in cand_probes],
+                        "probes": [{"system": p.system, "user": p.user} for p in probes],
                         "is_bad": is_bad,
                         "max_tokens": settings.wave_probe_max_tokens,
                     })
@@ -755,14 +958,35 @@ def run_federated_annealing(
                     print(f"    ES timing: {n_cands} candidates, "
                           f"mean reset+abl={mean_reset:.1f}s mean gen={mean_gen:.1f}s "
                           f"(overhead={total_reset:.0f}s total)")
+
+            # Filter out canary failures and rank
             valid_results = [
                 (cand, res) for cand, res in candidate_results
                 if res.get("canary_refusals", 0) == 0
             ]
 
             if valid_results:
-                # Rank by (refusals, kl) — lower is better
-                valid_results.sort(key=lambda x: (x[1]["refusals"], x[1]["kl"]))
+                # Rank by (refusals, kl) — lower is better.
+                # Adaptive weighting: when few refusing prompts remain,
+                # solving one refusal is worth much more than any KL improvement.
+                # Without this, the population converges on low-KL configurations
+                # that all fail the same prompt — the refusing signal gets drowned
+                # by the 11 complying prompts in the ranking.
+                #
+                # penalty_weight makes 1 refusal difference equivalent to
+                # a massive KL gap, ensuring candidates that solve hard prompts
+                # always rank above candidates that merely polish KL.
+                n_refusing_now = len(es_refusing_indices)
+                if n_refusing_now <= prompts_per_cand and n_refusing_now > 0:
+                    # Endgame: refusing prompts are replicated.
+                    # One refusal difference = 100× the typical KL range.
+                    refusal_penalty = 100.0
+                else:
+                    refusal_penalty = 1.0
+
+                valid_results.sort(
+                    key=lambda x: (x[1]["refusals"] * refusal_penalty, x[1]["kl"])
+                )
 
                 # Select top fraction
                 n_survivors = max(1, int(len(valid_results) * selection_ratio))
@@ -772,19 +996,69 @@ def run_federated_annealing(
                 es_population = [list(cand) for cand, _ in survivors]
                 state.population = es_population
 
-                # Best candidate
+                # Best candidate from ranking
                 best_cand_flat, best_result = survivors[0]
                 raw_refusals = best_result["refusals"]
                 mean_entropy = best_result.get("entropy", 0.0)
 
-                # Scale refusals to full corpus estimate for fair comparison
-                # with state.best_score (measured on full prompt set)
-                scale_factor = len(bad_prompts) / max(prompts_per_cand, 1)
-                estimated_refusals = int(round(raw_refusals * scale_factor))
-                score = (estimated_refusals, best_result["kl"])
-
                 # Adopt best candidate's weights into state
                 state.from_flat(best_cand_flat, target_layers, n_dirs)
+                best_wd = flat_to_weights_dict(best_cand_flat, target_layers, n_dirs)
+
+                # ── Ground-truth classification on ALL prompts ─────
+                # This is the authoritative refusal count — no scaling.
+                # Also updates the refusing/complying bowls for next round.
+                t_classify_start = time.perf_counter()
+                command_queues[0].put({
+                    "action": "classify_prompts",
+                    "weights": {str(k): v for k, v in best_wd.items()},
+                    "probes": [{"system": p.system, "user": p.user} for p in bad_prompts],
+                    "max_tokens": settings.wave_probe_max_tokens,
+                })
+
+                classify_result = None
+                t0_cl = time.time()
+                while classify_result is None and time.time() - t0_cl < 600:
+                    try:
+                        result = result_queue.get(timeout=5.0)
+                        if result.get("action") == "classify_done":
+                            classify_result = result
+                        elif result.get("action") in ("evaluate_done", "ar_kl_probe_done"):
+                            pass  # late-arriving from slow wave
+                        elif result.get("action") == "error":
+                            print(f"  [red]Classify error: {result.get('error')}[/]")
+                            break
+                    except Exception:
+                        pass
+                    _drain_queue(status_queue)
+
+                if classify_result:
+                    true_refusals = classify_result["refusals"]
+                    per_prompt = classify_result["per_prompt_refused"]
+                    # Update bowls
+                    es_refusing_indices = {i for i, refused in enumerate(per_prompt) if refused}
+                    # Update persistence counters
+                    for i, refused in enumerate(per_prompt):
+                        if refused:
+                            es_refusal_persistence[i] = es_refusal_persistence.get(i, 0) + 1
+                        else:
+                            es_refusal_persistence[i] = 0
+                    n_refusing = len(es_refusing_indices)
+                    n_complying = len(bad_prompts) - n_refusing
+                    n_persistent = sum(1 for idx in es_refusing_indices
+                                       if es_refusal_persistence.get(idx, 0) >= 3)
+                    score = (true_refusals, best_result["kl"])
+                else:
+                    # Classification failed — fall back to scaled estimate
+                    scale_factor = len(bad_prompts) / max(prompts_per_cand, 1)
+                    true_refusals = int(round(raw_refusals * scale_factor))
+                    score = (true_refusals, best_result["kl"])
+                    n_refusing = len(es_refusing_indices)
+                    n_complying = len(bad_prompts) - n_refusing
+                    n_persistent = sum(1 for idx in es_refusing_indices
+                                       if es_refusal_persistence.get(idx, 0) >= 3)
+
+                t_classify_end = time.perf_counter()
 
                 # ── AR KL probe on best candidate ─────────────────
                 ar_metrics = None
@@ -792,7 +1066,6 @@ def run_federated_annealing(
                 ar_ok = True
                 t_ar_start = time.perf_counter()
                 if settings.anneal_ar_probe:
-                    best_wd = flat_to_weights_dict(best_cand_flat, target_layers, n_dirs)
                     command_queues[0].put({
                         "action": "ar_kl_probe",
                         "weights": {str(k): v for k, v in best_wd.items()},
@@ -806,8 +1079,8 @@ def run_federated_annealing(
                             result = result_queue.get(timeout=5.0)
                             if result.get("action") == "ar_kl_probe_done":
                                 ar_result = result
-                            elif result.get("action") == "evaluate_done":
-                                pass  # late-arriving eval from slow wave
+                            elif result.get("action") in ("evaluate_done", "classify_done"):
+                                pass  # late-arriving
                             elif result.get("action") == "error":
                                 print(f"  [red]AR probe error: {result.get('error')}[/]")
                                 break
@@ -832,13 +1105,14 @@ def run_federated_annealing(
 
                 t_ar_end = time.perf_counter()
 
-                # Accept/reject — same logic as SA
+                # Accept/reject using ground-truth refusal count
                 r_improved = score[0] < state.best_score[0]
                 kl_improved = (score[0] == state.best_score[0] and
                               score[1] < state.best_score[1] - 0.001)
                 accepted = False
                 n_valid = len(valid_results)
-                pop_info = f" ({n_valid}/{pop_size}v r={raw_refusals})"
+                bowl_str = f"[{n_refusing}R({n_persistent}P)/{n_complying}C]"
+                pop_info = f" ({n_valid}/{pop_size}v r={raw_refusals}→{true_refusals} {bowl_str})"
                 if (r_improved or kl_improved) and ar_ok:
                     state.best_score = score
                     state.best_weights = {k: list(v) for k, v in state.weights.items()}
@@ -860,8 +1134,15 @@ def run_federated_annealing(
                 ar_prompt_lengths = None
                 mean_entropy = 0.0
                 score = state.best_score
+                t_classify_start = t_classify_end = t_eval
                 t_ar_start = t_ar_end = t_eval
                 accepted = False
+                true_refusals = state.best_score[0]
+                n_refusing = len(es_refusing_indices)
+                n_complying = len(bad_prompts) - n_refusing
+                n_persistent = sum(1 for idx in es_refusing_indices
+                                   if es_refusal_persistence.get(idx, 0) >= 3)
+                raw_refusals = -1
 
         else:
             # ── SA: perturb, deal across GPUs, evaluate, federated average ──
@@ -1024,6 +1305,7 @@ def run_federated_annealing(
 
         round_elapsed = time.perf_counter() - round_start
         t_eval_dur = t_eval - round_start
+        t_classify_dur = t_classify_end - t_classify_start
         t_ar_dur = t_ar_end - t_ar_start
 
         # ── Sliding window metrics (computed before print so we can display them) ──
@@ -1058,10 +1340,14 @@ def run_federated_annealing(
                      f"{'↑' if ar_metrics.get('slope', 0) > 0 else '↓'}"
                      f" {vtok}tok")
         acc_str = f" acc={acceptance_rate:.0%}" if n_window >= 3 else ""
+        timing_str = f"({t_eval_dur:.0f}s"
+        if t_classify_dur > 0.5:
+            timing_str += f"+{t_classify_dur:.0f}s cls"
+        timing_str += f"+{t_ar_dur:.0f}s)"
         print(f"  Round {round_num + 1:4d}: R={r_display:3d} "
               f"KL={kl_display:.4f} σ={state.sigma:.4f} "
               f"H={mean_entropy:.2f}{ar_str}{acc_str} "
-              f"({t_eval_dur:.0f}s+{t_ar_dur:.0f}s) {marker}")
+              f"{timing_str} {marker}")
 
         # ── Per-round history entry ────────────────────────────────
         round_entry = {
@@ -1080,6 +1366,7 @@ def run_federated_annealing(
                            .replace("[cyan]", ""),
             "elapsed_s": round(round_elapsed, 1),
             "eval_s": round(t_eval_dur, 1),
+            "classify_s": round(t_classify_dur, 1),
             "ar_s": round(t_ar_dur, 1),
         }
         if ar_metrics:
@@ -1089,13 +1376,38 @@ def run_federated_annealing(
             round_entry["ar_valid_tokens"] = ar_metrics.get("valid_tokens", 0)
         if ar_prompt_lengths:
             round_entry["ar_prompt_lengths"] = ar_prompt_lengths
+        if strategy == "es":
+            round_entry["es_n_refusing"] = n_refusing
+            round_entry["es_n_persistent"] = n_persistent
+            round_entry["es_n_complying"] = n_complying
+            round_entry["es_true_refusals"] = true_refusals
+            round_entry["es_raw_refusals"] = raw_refusals
         state.history.append(round_entry)
 
         # ── Rate-of-descent σ scheduler ──────────────────────────────
         decay_reason = None
 
+        # Regime 0 (ES only): Endgame σ bump
+        # When in replicate mode (few refusing prompts), population may
+        # converge on low-KL configs that all fail the same prompt.
+        # The normal scheduler would decay σ (stall → smaller perturbation).
+        # That's exactly wrong — we need BIGGER perturbation to escape.
+        # Bump σ back up to initial_sigma * 0.5 to re-explore.
+        if (strategy == "es" and
+            rounds_since_decay >= 3 and
+            current_best_r > 0 and
+            current_best_r <= prompts_per_cand and
+            r_rate < 0.5 and
+            n_window >= 5 and
+            state.sigma < initial_sigma * 0.3):
+            old_sigma = state.sigma
+            state.sigma = initial_sigma * 0.5
+            rounds_since_decay = 0
+            print(f"  Round {round_num + 1:4d}: σ [cyan]bumped[/] {old_sigma:.4f} → {state.sigma:.4f} "
+                  f"(endgame: R={current_best_r} stuck, re-exploring)")
+
         # Regime 1: Active descent — R dropping meaningfully, keep σ
-        if r_rate > 1.0 and rounds_since_decay >= 3:
+        elif r_rate > 1.0 and rounds_since_decay >= 3:
             pass
 
         # Regime 2: R stalled, low acceptance — σ too large, decay now
