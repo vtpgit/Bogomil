@@ -264,13 +264,18 @@ Examples:
     if settings.anneal_mode:
         # Federated annealing — no Optuna in loop
         print()
-        print("[bold cyan]Federated Annealing mode[/]")
+        strat = settings.anneal_strategy.upper()
+        print(f"[bold cyan]Federated Annealing mode ({strat})[/]")
         print(f"  Target layers: {settings.wave_target_layers or 'auto-detect'}")
         print(f"  Max rounds: {settings.anneal_max_rounds}")
         print(f"  Initial sigma: {settings.anneal_initial_sigma}")
         print(f"  Sigma decay: {settings.anneal_sigma_decay}")
         print(f"  Patience: {settings.anneal_patience}")
         print(f"  GPUs: {len(gpus)} workers")
+        if settings.anneal_strategy == "es":
+            print(f"  Population: {settings.anneal_es_population}")
+            print(f"  Prompts/candidate: {settings.anneal_es_prompts_per_candidate}")
+            print(f"  Selection: top {settings.anneal_es_selection_ratio:.0%}")
         print()
         anneal_result = engine.run_anneal(target_layers=settings.wave_target_layers)
 
@@ -306,12 +311,16 @@ Examples:
     if anneal_result and anneal_result.history:
         final = anneal_result.history[-1]
         print(f"\n[bold]=== Annealing Summary ===[/]")
+        print(f"Strategy: {settings.anneal_strategy.upper()}")
         print(f"Rounds: {anneal_result.round_num + 1}")
         print(f"Final sigma: {anneal_result.sigma:.4f}")
         print(f"Refusals: {final.get('refusals', '?')}")
         print(f"KL(50t): {final.get('kl', 0):.4f}")
         print(f"KL(1t): {final.get('kl_headline', 0):.4f}")
         print(f"Entropy: {final.get('entropy', 0):.2f}")
+        if final.get('ar_slope') is not None:
+            print(f"AR slope: {final['ar_slope']:.6f}")
+            print(f"AR drift: {final.get('ar_drift_ratio', 0):.2f}x")
         print(f"\nLayer weights:")
         for layer in sorted(anneal_result.best_weights.keys()):
             w = anneal_result.best_weights[layer]

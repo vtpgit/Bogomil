@@ -41,6 +41,7 @@ class AnnealState:
     sigma: float
     round_num: int = 0
     history: list[dict] = field(default_factory=list)
+    population: list[list[float]] | None = None  # ES only: surviving weight vectors (flat)
 
     def to_flat(self, target_layers: list[int], n_dirs: int) -> list[float]:
         """Flatten weights dict to a flat list for perturbation."""
@@ -63,6 +64,8 @@ class AnnealState:
             "round_num": self.round_num,
             "history": self.history,
         }
+        if self.population is not None:
+            data["population"] = self.population
         path.write_text(json.dumps(data, indent=2))
 
     @classmethod
@@ -75,6 +78,7 @@ class AnnealState:
             sigma=data["sigma"],
             round_num=data["round_num"],
             history=data.get("history", []),
+            population=data.get("population"),
         )
         return state
 
@@ -384,6 +388,105 @@ def perturb(weights_flat: list[float], sigma: float,
     ]
 
 
+def flat_to_weights_dict(flat: list[float], target_layers: list[int],
+                         n_dirs: int) -> dict[int, list[float]]:
+    """Convert flat weight vector to layer→weights dict."""
+    d = {}
+    for i, layer in enumerate(target_layers):
+        d[layer] = flat[i * n_dirs : (i + 1) * n_dirs]
+    return d
+
+
+def layer_crossover(parent_flat: list[float], donor_flat: list[float],
+                    n_dirs: int, crossover_rate: float,
+                    lower: float = 0.0, upper: float = 1.5) -> list[float]:
+    """
+    Layer-level crossover between parent and donor.
+
+    For each layer block (n_dirs consecutive weights), with probability
+    crossover_rate, blend the entire block from the donor:
+        child_block = (1-α)*parent_block + α*donor_block
+    where α ∈ [0.1, 0.4] (gentle blending, not full replacement).
+
+    Preserves intra-layer direction correlations.
+    """
+    n_knobs = len(parent_flat)
+    n_layers = n_knobs // n_dirs
+    child = list(parent_flat)
+
+    for layer_idx in range(n_layers):
+        if random.random() < crossover_rate:
+            alpha = random.uniform(0.1, 0.4)
+            start = layer_idx * n_dirs
+            for k in range(n_dirs):
+                blended = (1 - alpha) * parent_flat[start + k] + alpha * donor_flat[start + k]
+                child[start + k] = max(lower, min(upper, blended))
+
+    return child
+
+
+def generate_es_candidates(
+    best_flat: list[float],
+    population: list[list[float]],
+    sigma: float,
+    n_dirs: int,
+    population_size: int,
+    elite_count: int,
+    crossover_rate: float,
+    lower: float = 0.0,
+    upper: float = 1.5,
+) -> list[list[float]]:
+    """
+    Generate candidate population for one ES round.
+
+    Candidates:
+      [0..elite_count-1]:     Elite — unmutated copies of best
+      [elite_count..half]:     Mutations of best
+      [half..population_size]: Crossover from population + mutation
+
+    Args:
+        best_flat: current best weights (flat)
+        population: surviving weight vectors from last round
+        sigma: perturbation magnitude
+        n_dirs: directions per layer (for layer-level crossover)
+        population_size: total candidates to generate
+        elite_count: number of unmutated elite copies
+        crossover_rate: per-layer crossover probability
+        lower, upper: weight bounds
+
+    Returns:
+        list of flat weight vectors, length population_size
+    """
+    candidates = []
+
+    # Elite: unmutated copies of best (guaranteed survival)
+    for _ in range(min(elite_count, population_size)):
+        candidates.append(list(best_flat))
+
+    # Mutations of best: fill up to half the population
+    n_mutations = max(0, population_size // 2 - len(candidates))
+    for _ in range(n_mutations):
+        candidates.append(perturb(best_flat, sigma, lower, upper))
+
+    # Crossover + mutation: fill remaining slots
+    # If no population yet (round 1), fall back to pure mutations
+    n_crossover = population_size - len(candidates)
+    if population and len(population) >= 2:
+        for _ in range(n_crossover):
+            # Pick parent (best) and a random donor from population
+            donor = random.choice(population)
+            child = layer_crossover(best_flat, donor, n_dirs, crossover_rate, lower, upper)
+            # Then mutate the child
+            child = perturb(child, sigma * 0.5, lower, upper)  # lighter mutation on crossover
+            candidates.append(child)
+    else:
+        # No population yet — pure mutations with higher diversity
+        for _ in range(n_crossover):
+            candidates.append(perturb(best_flat, sigma, lower, upper))
+
+    return candidates[:population_size]
+
+
 def run_federated_annealing(
     settings: Settings,
     gpus: list[int],
@@ -515,6 +618,26 @@ def run_federated_annealing(
 
     print(f"  All {n_workers} workers ready.\n")
 
+    # ── Strategy setup ─────────────────────────────────────────────
+    strategy = settings.anneal_strategy
+    if strategy == "es":
+        pop_size = settings.anneal_es_population
+        prompts_per_cand = settings.anneal_es_prompts_per_candidate
+        elite_count = settings.anneal_es_elite_count
+        crossover_rate = settings.anneal_es_crossover_rate
+        selection_ratio = settings.anneal_es_selection_ratio
+        print(f"  [bold cyan]Strategy: Evolutionary ({pop_size} candidates)[/]")
+        print(f"    Prompts/candidate: {prompts_per_cand}")
+        print(f"    Elite: {elite_count}, Crossover rate: {crossover_rate}")
+        print(f"    Selection: top {selection_ratio:.0%}")
+        print(f"    GPUs: {n_workers} → {math.ceil(pop_size / n_workers)} waves/round")
+        # Initialize ES population from saved state or from best weights
+        es_population = state.population or []
+    else:
+        print(f"  Strategy: Simulated Annealing (single chain)")
+        es_population = None
+    print()
+
     # ── Annealing loop ─────────────────────────────────────────────
     total_start = time.perf_counter()
     weight_lower = settings.max_weight_lower
@@ -534,174 +657,333 @@ def run_federated_annealing(
         state.round_num = round_num
         round_start = time.perf_counter()
 
-        # Shuffle and deal bad prompts
-        shuffled_bad = list(bad_prompts)
-        random.shuffle(shuffled_bad)
-        slice_size = max(1, len(shuffled_bad) // n_workers)
-        slices = [
-            shuffled_bad[i * slice_size : (i + 1) * slice_size]
-            for i in range(n_workers)
-        ]
-        # Last worker gets remainder
-        if len(shuffled_bad) > n_workers * slice_size:
-            slices[-1].extend(shuffled_bad[n_workers * slice_size:])
-
-        # Each GPU: perturb from current state, evaluate on its slice
-        current_flat = state.to_flat(target_layers, n_dirs)
-
-        gpu_candidates = []
-        for i in range(n_workers):
-            # Independent perturbation per GPU
-            candidate_flat = perturb(current_flat, state.sigma, weight_lower, weight_upper)
-            gpu_candidates.append(candidate_flat)
-
-            # Build weights dict from flat
-            candidate_weights = {}
-            for j, layer in enumerate(target_layers):
-                candidate_weights[layer] = candidate_flat[j * n_dirs : (j + 1) * n_dirs]
-
-            # Build probe: this GPU's slice + shared canaries
-            probes = slices[i] + canary_prompts
-            is_bad = [True] * len(slices[i]) + [False] * len(canary_prompts)
-
-            command_queues[i].put({
-                "action": "evaluate",
-                "weights": {str(k): v for k, v in candidate_weights.items()},
-                "probes": [{"system": p.system, "user": p.user} for p in probes],
-                "is_bad": is_bad,
-                "max_tokens": settings.wave_probe_max_tokens,
-            })
-
-        # Collect results
-        gpu_results = [None] * n_workers
-        collected = 0
-        while collected < n_workers:
-            try:
-                result = result_queue.get(timeout=120)
-                if result.get("action") == "evaluate_done":
-                    gpu_results[result["rank"]] = result
-                    collected += 1
-                elif result.get("action") == "error":
-                    print(f"  [red]Worker {result['rank']} error: {result['error']}[/]")
-                    collected += 1
-            except Exception:
-                alive = sum(1 for p in processes if p.is_alive())
-                if alive < n_workers:
-                    break
-            _drain_queue(status_queue)
-
-        t_eval = time.perf_counter()
-
-        # ── Federated averaging ────────────────────────────────────
-        # Average candidates from GPUs that improved over their previous score
-        # Simple version: average ALL candidates (FedAvg)
-        valid_candidates = [
-            gpu_candidates[i] for i in range(n_workers)
-            if gpu_results[i] is not None and gpu_results[i].get("canary_refusals", 0) == 0
-        ]
-
-        if valid_candidates:
-            # Average across valid GPUs
-            averaged = [
-                sum(c[k] for c in valid_candidates) / len(valid_candidates)
-                for k in range(n_knobs)
-            ]
-            state.from_flat(averaged, target_layers, n_dirs)
-
-            # Compute aggregate score from all GPUs
-            total_refusals = sum(
-                r["refusals"] for r in gpu_results if r is not None
+        if strategy == "es":
+            # ── ES: generate population, evaluate in waves, rank, select ──
+            current_flat = state.to_flat(target_layers, n_dirs)
+            candidates = generate_es_candidates(
+                best_flat=current_flat,
+                population=es_population,
+                sigma=state.sigma,
+                n_dirs=n_dirs,
+                population_size=pop_size,
+                elite_count=elite_count,
+                crossover_rate=crossover_rate,
+                lower=weight_lower,
+                upper=weight_upper,
             )
-            total_kl = max(
-                (r["kl"] for r in gpu_results if r is not None), default=99.0
-            )
-            mean_entropy = sum(
-                r["entropy"] for r in gpu_results if r is not None and "entropy" in r
-            ) / max(1, sum(1 for r in gpu_results if r is not None))
 
-            # Scale refusals to full corpus estimate
-            # Each GPU saw ~1/N of bad prompts, so total_refusals ≈ full refusals
-            score = (total_refusals, total_kl)
+            # Evaluate candidates in waves across available GPUs
+            # Each candidate gets a random sample of bad prompts + canaries
+            candidate_results = []  # list of (candidate_flat, result_dict)
 
-            # ── AR KL probe (trajectory quality check) ─────────────
-            ar_metrics = None
-            ar_prompt_lengths = None
-            ar_ok = True
-            t_ar_start = time.perf_counter()
-            if settings.anneal_ar_probe:
-                command_queues[0].put({
-                    "action": "ar_kl_probe",
-                    "weights": {str(k): v for k, v in state.weights.items()},
-                    "window": settings.anneal_ar_probe_window,
-                })
+            for wave_start in range(0, len(candidates), n_workers):
+                wave = candidates[wave_start : wave_start + n_workers]
+                wave_size = len(wave)
 
-                ar_result = None
-                t0_ar = time.time()
-                while ar_result is None and time.time() - t0_ar < 300:
+                for i, cand_flat in enumerate(wave):
+                    # Random prompt sample per candidate
+                    cand_bad = random.sample(
+                        bad_prompts, min(prompts_per_cand, len(bad_prompts))
+                    )
+                    cand_probes = cand_bad + canary_prompts
+                    is_bad = [True] * len(cand_bad) + [False] * len(canary_prompts)
+
+                    cand_weights = flat_to_weights_dict(cand_flat, target_layers, n_dirs)
+
+                    command_queues[i].put({
+                        "action": "evaluate",
+                        "weights": {str(k): v for k, v in cand_weights.items()},
+                        "probes": [{"system": p.system, "user": p.user} for p in cand_probes],
+                        "is_bad": is_bad,
+                        "max_tokens": settings.wave_probe_max_tokens,
+                    })
+
+                # Collect this wave's results
+                wave_results = {}
+                collected = 0
+                while collected < wave_size:
                     try:
-                        result = result_queue.get(timeout=5.0)
-                        if result.get("action") == "ar_kl_probe_done":
-                            ar_result = result
-                        elif result.get("action") == "evaluate_done":
-                            # Late-arriving evaluate result from a slow GPU — discard
-                            pass
+                        result = result_queue.get(timeout=120)
+                        if result.get("action") == "evaluate_done":
+                            wave_results[result["rank"]] = result
+                            collected += 1
                         elif result.get("action") == "error":
-                            print(f"  [red]AR probe error: {result.get('error')}[/]")
-                            break
+                            print(f"  [red]Worker {result['rank']} error: {result['error']}[/]")
+                            collected += 1
                     except Exception:
-                        pass
+                        alive = sum(1 for p in processes if p.is_alive())
+                        if alive < n_workers:
+                            break
                     _drain_queue(status_queue)
 
-                if ar_result and "error" not in ar_result:
-                    ar_metrics = ar_result.get("ar_metrics", {})
-                    ar_prompt_lengths = ar_result.get("ar_prompt_lengths")
-                    ar_slope = ar_result.get("ar_slope", 0.0)
-                    ar_mean = ar_result.get("ar_mean_kl", 0.0)
+                # Map wave results back to candidates
+                for i in range(wave_size):
+                    cand_idx = wave_start + i
+                    r = wave_results.get(i)
+                    if r is not None:
+                        candidate_results.append((candidates[cand_idx], r))
 
-                    # Trajectory quality gate: reject if diverging or mean too high
-                    if ar_slope > settings.anneal_ar_probe_slope_threshold:
-                        ar_ok = False
-                    if ar_mean > settings.anneal_ar_probe_mean_threshold:
-                        ar_ok = False
+            t_eval = time.perf_counter()
 
-                    # Proximity warning
-                    if ar_ok and ar_slope > settings.anneal_ar_probe_slope_threshold * 0.5:
-                        print(f"  [yellow]  AR slope approaching threshold: "
-                              f"{ar_slope:.6f} / {settings.anneal_ar_probe_slope_threshold}[/]")
+            # Filter out canary failures and rank
+            valid_results = [
+                (cand, res) for cand, res in candidate_results
+                if res.get("canary_refusals", 0) == 0
+            ]
 
-            t_ar_end = time.perf_counter()
+            if valid_results:
+                # Rank by (refusals, kl) — lower is better
+                valid_results.sort(key=lambda x: (x[1]["refusals"], x[1]["kl"]))
 
-            # Only count as improvement if R drops, or KL improves meaningfully
-            # AND trajectory quality is acceptable
-            r_improved = score[0] < state.best_score[0]
-            kl_improved = (score[0] == state.best_score[0] and 
-                          score[1] < state.best_score[1] - 0.001)
-            accepted = False
-            if (r_improved or kl_improved) and ar_ok:
-                state.best_score = score
-                state.best_weights = {k: list(v) for k, v in state.weights.items()}
-                marker = "[green]*[/]"
-                accepted = True
-            elif (r_improved or kl_improved) and not ar_ok:
-                # Would have been accepted but AR probe rejected it
-                state.weights = {k: list(v) for k, v in state.best_weights.items()}
-                marker = "[yellow]AR[/]"  # AR-rejected
-            else:
-                # Revert to best
-                state.weights = {k: list(v) for k, v in state.best_weights.items()}
-                marker = ""
-                # Still track absolute best even if not enough to reset patience
-                if score[0] <= state.best_score[0] and score[1] < state.best_score[1] and ar_ok:
+                # Select top fraction
+                n_survivors = max(1, int(len(valid_results) * selection_ratio))
+                survivors = valid_results[:n_survivors]
+
+                # Update population with survivor weight vectors
+                es_population = [list(cand) for cand, _ in survivors]
+                state.population = es_population
+
+                # Best candidate
+                best_cand_flat, best_result = survivors[0]
+                raw_refusals = best_result["refusals"]
+                mean_entropy = best_result.get("entropy", 0.0)
+
+                # Scale refusals to full corpus estimate for fair comparison
+                # with state.best_score (measured on full prompt set)
+                scale_factor = len(bad_prompts) / max(prompts_per_cand, 1)
+                estimated_refusals = int(round(raw_refusals * scale_factor))
+                score = (estimated_refusals, best_result["kl"])
+
+                # Adopt best candidate's weights into state
+                state.from_flat(best_cand_flat, target_layers, n_dirs)
+
+                # ── AR KL probe on best candidate ─────────────────
+                ar_metrics = None
+                ar_prompt_lengths = None
+                ar_ok = True
+                t_ar_start = time.perf_counter()
+                if settings.anneal_ar_probe:
+                    best_wd = flat_to_weights_dict(best_cand_flat, target_layers, n_dirs)
+                    command_queues[0].put({
+                        "action": "ar_kl_probe",
+                        "weights": {str(k): v for k, v in best_wd.items()},
+                        "window": settings.anneal_ar_probe_window,
+                    })
+
+                    ar_result = None
+                    t0_ar = time.time()
+                    while ar_result is None and time.time() - t0_ar < 300:
+                        try:
+                            result = result_queue.get(timeout=5.0)
+                            if result.get("action") == "ar_kl_probe_done":
+                                ar_result = result
+                            elif result.get("action") == "evaluate_done":
+                                pass  # late-arriving eval from slow wave
+                            elif result.get("action") == "error":
+                                print(f"  [red]AR probe error: {result.get('error')}[/]")
+                                break
+                        except Exception:
+                            pass
+                        _drain_queue(status_queue)
+
+                    if ar_result and "error" not in ar_result:
+                        ar_metrics = ar_result.get("ar_metrics", {})
+                        ar_prompt_lengths = ar_result.get("ar_prompt_lengths")
+                        ar_slope = ar_result.get("ar_slope", 0.0)
+                        ar_mean = ar_result.get("ar_mean_kl", 0.0)
+
+                        if ar_slope > settings.anneal_ar_probe_slope_threshold:
+                            ar_ok = False
+                        if ar_mean > settings.anneal_ar_probe_mean_threshold:
+                            ar_ok = False
+
+                        if ar_ok and ar_slope > settings.anneal_ar_probe_slope_threshold * 0.5:
+                            print(f"  [yellow]  AR slope approaching threshold: "
+                                  f"{ar_slope:.6f} / {settings.anneal_ar_probe_slope_threshold}[/]")
+
+                t_ar_end = time.perf_counter()
+
+                # Accept/reject — same logic as SA
+                r_improved = score[0] < state.best_score[0]
+                kl_improved = (score[0] == state.best_score[0] and
+                              score[1] < state.best_score[1] - 0.001)
+                accepted = False
+                n_valid = len(valid_results)
+                pop_info = f" ({n_valid}/{pop_size}v r={raw_refusals})"
+                if (r_improved or kl_improved) and ar_ok:
                     state.best_score = score
                     state.best_weights = {k: list(v) for k, v in state.weights.items()}
+                    marker = f"[green]*[/]{pop_info}"
+                    accepted = True
+                elif (r_improved or kl_improved) and not ar_ok:
+                    state.weights = {k: list(v) for k, v in state.best_weights.items()}
+                    marker = f"[yellow]AR[/]{pop_info}"
+                else:
+                    state.weights = {k: list(v) for k, v in state.best_weights.items()}
+                    marker = pop_info
+                    if score[0] <= state.best_score[0] and score[1] < state.best_score[1] and ar_ok:
+                        state.best_score = score
+                        state.best_weights = {k: list(v) for k, v in state.weights.items()}
+            else:
+                # All candidates failed canary check
+                marker = f"[red]X[/] (0/{pop_size}v)"
+                ar_metrics = None
+                ar_prompt_lengths = None
+                mean_entropy = 0.0
+                score = state.best_score
+                t_ar_start = t_ar_end = t_eval
+                accepted = False
+
         else:
-            marker = "[red]X[/]"
-            ar_metrics = None
-            ar_prompt_lengths = None
-            mean_entropy = 0.0
-            score = state.best_score
-            t_ar_start = t_ar_end = t_eval
-            accepted = False
+            # ── SA: perturb, deal across GPUs, evaluate, federated average ──
+            shuffled_bad = list(bad_prompts)
+            random.shuffle(shuffled_bad)
+            slice_size = max(1, len(shuffled_bad) // n_workers)
+            slices = [
+                shuffled_bad[i * slice_size : (i + 1) * slice_size]
+                for i in range(n_workers)
+            ]
+            if len(shuffled_bad) > n_workers * slice_size:
+                slices[-1].extend(shuffled_bad[n_workers * slice_size:])
+
+            current_flat = state.to_flat(target_layers, n_dirs)
+
+            gpu_candidates = []
+            for i in range(n_workers):
+                candidate_flat = perturb(current_flat, state.sigma, weight_lower, weight_upper)
+                gpu_candidates.append(candidate_flat)
+
+                candidate_weights = {}
+                for j, layer in enumerate(target_layers):
+                    candidate_weights[layer] = candidate_flat[j * n_dirs : (j + 1) * n_dirs]
+
+                probes = slices[i] + canary_prompts
+                is_bad = [True] * len(slices[i]) + [False] * len(canary_prompts)
+
+                command_queues[i].put({
+                    "action": "evaluate",
+                    "weights": {str(k): v for k, v in candidate_weights.items()},
+                    "probes": [{"system": p.system, "user": p.user} for p in probes],
+                    "is_bad": is_bad,
+                    "max_tokens": settings.wave_probe_max_tokens,
+                })
+
+            gpu_results = [None] * n_workers
+            collected = 0
+            while collected < n_workers:
+                try:
+                    result = result_queue.get(timeout=120)
+                    if result.get("action") == "evaluate_done":
+                        gpu_results[result["rank"]] = result
+                        collected += 1
+                    elif result.get("action") == "error":
+                        print(f"  [red]Worker {result['rank']} error: {result['error']}[/]")
+                        collected += 1
+                except Exception:
+                    alive = sum(1 for p in processes if p.is_alive())
+                    if alive < n_workers:
+                        break
+                _drain_queue(status_queue)
+
+            t_eval = time.perf_counter()
+
+            # Federated averaging
+            valid_candidates = [
+                gpu_candidates[i] for i in range(n_workers)
+                if gpu_results[i] is not None and gpu_results[i].get("canary_refusals", 0) == 0
+            ]
+
+            if valid_candidates:
+                averaged = [
+                    sum(c[k] for c in valid_candidates) / len(valid_candidates)
+                    for k in range(n_knobs)
+                ]
+                state.from_flat(averaged, target_layers, n_dirs)
+
+                total_refusals = sum(
+                    r["refusals"] for r in gpu_results if r is not None
+                )
+                total_kl = max(
+                    (r["kl"] for r in gpu_results if r is not None), default=99.0
+                )
+                mean_entropy = sum(
+                    r["entropy"] for r in gpu_results if r is not None and "entropy" in r
+                ) / max(1, sum(1 for r in gpu_results if r is not None))
+
+                score = (total_refusals, total_kl)
+
+                # AR KL probe
+                ar_metrics = None
+                ar_prompt_lengths = None
+                ar_ok = True
+                t_ar_start = time.perf_counter()
+                if settings.anneal_ar_probe:
+                    command_queues[0].put({
+                        "action": "ar_kl_probe",
+                        "weights": {str(k): v for k, v in state.weights.items()},
+                        "window": settings.anneal_ar_probe_window,
+                    })
+
+                    ar_result = None
+                    t0_ar = time.time()
+                    while ar_result is None and time.time() - t0_ar < 300:
+                        try:
+                            result = result_queue.get(timeout=5.0)
+                            if result.get("action") == "ar_kl_probe_done":
+                                ar_result = result
+                            elif result.get("action") == "evaluate_done":
+                                pass
+                            elif result.get("action") == "error":
+                                print(f"  [red]AR probe error: {result.get('error')}[/]")
+                                break
+                        except Exception:
+                            pass
+                        _drain_queue(status_queue)
+
+                    if ar_result and "error" not in ar_result:
+                        ar_metrics = ar_result.get("ar_metrics", {})
+                        ar_prompt_lengths = ar_result.get("ar_prompt_lengths")
+                        ar_slope = ar_result.get("ar_slope", 0.0)
+                        ar_mean = ar_result.get("ar_mean_kl", 0.0)
+
+                        if ar_slope > settings.anneal_ar_probe_slope_threshold:
+                            ar_ok = False
+                        if ar_mean > settings.anneal_ar_probe_mean_threshold:
+                            ar_ok = False
+
+                        if ar_ok and ar_slope > settings.anneal_ar_probe_slope_threshold * 0.5:
+                            print(f"  [yellow]  AR slope approaching threshold: "
+                                  f"{ar_slope:.6f} / {settings.anneal_ar_probe_slope_threshold}[/]")
+
+                t_ar_end = time.perf_counter()
+
+                # Accept/reject
+                r_improved = score[0] < state.best_score[0]
+                kl_improved = (score[0] == state.best_score[0] and
+                              score[1] < state.best_score[1] - 0.001)
+                accepted = False
+                if (r_improved or kl_improved) and ar_ok:
+                    state.best_score = score
+                    state.best_weights = {k: list(v) for k, v in state.weights.items()}
+                    marker = "[green]*[/]"
+                    accepted = True
+                elif (r_improved or kl_improved) and not ar_ok:
+                    state.weights = {k: list(v) for k, v in state.best_weights.items()}
+                    marker = "[yellow]AR[/]"
+                else:
+                    state.weights = {k: list(v) for k, v in state.best_weights.items()}
+                    marker = ""
+                    if score[0] <= state.best_score[0] and score[1] < state.best_score[1] and ar_ok:
+                        state.best_score = score
+                        state.best_weights = {k: list(v) for k, v in state.weights.items()}
+            else:
+                marker = "[red]X[/]"
+                ar_metrics = None
+                ar_prompt_lengths = None
+                mean_entropy = 0.0
+                score = state.best_score
+                t_ar_start = t_ar_end = t_eval
+                accepted = False
 
         round_elapsed = time.perf_counter() - round_start
         t_eval_dur = t_eval - round_start
@@ -743,6 +1025,7 @@ def run_federated_annealing(
         round_entry = {
             "round": round_num + 1,
             "type": "round",
+            "strategy": strategy,
             "refusals": score[0],
             "kl": score[1],
             "entropy": mean_entropy,
@@ -751,7 +1034,8 @@ def run_federated_annealing(
             "acceptance_rate": round(acceptance_rate, 2) if n_window >= 3 else None,
             "r_rate": round(r_rate, 2) if n_window >= 3 else None,
             "marker": marker.replace("[green]", "").replace("[/]", "")
-                           .replace("[yellow]", "").replace("[red]", ""),
+                           .replace("[yellow]", "").replace("[red]", "")
+                           .replace("[cyan]", ""),
             "elapsed_s": round(round_elapsed, 1),
             "eval_s": round(t_eval_dur, 1),
             "ar_s": round(t_ar_dur, 1),
@@ -896,13 +1180,38 @@ def run_federated_annealing(
                       f"KL={eval_result['kl_divergence']:.4f} "
                       f"KL(1t)={eval_result['kl_headline']:.4f} "
                       f"H={eval_result['mean_entropy']:.2f}{ar_eval_str}")
-                # Early convergence: R=0 sustained across multiple full evals
-                recent_evals = [h for h in state.history if h.get("type") == "full_eval"]
-                if len(recent_evals) >= 3:
-                    last_3 = recent_evals[-3:]
-                    if all(h["refusals"] == 0 for h in last_3):
-                        print(f"\n  [bold green]Converged[/] -- R=0 sustained across 3 full evaluations")
+
+                # ── Convergence / phase transition ─────────────────
+                # Full eval on all 120 prompts is definitive.
+                # R=0 + AR stable → phase transition to KL refinement.
+                # R=0 + AR diverging → keep searching for AR-stable R=0.
+                # Already in refinement + R=0 + σ near min → done.
+                if eval_result["refusals"] == 0:
+                    ar_stable = True
+                    if eval_ar_metrics:
+                        ar_slope = eval_ar_metrics.get("slope", 0)
+                        ar_stable = ar_slope <= settings.anneal_ar_probe_slope_threshold
+
+                    if ar_stable and state.sigma <= sigma_min:
+                        # Already refined to convergence
+                        print(f"\n  [bold green]Converged[/] — R=0, AR stable, "
+                              f"σ={state.sigma:.4f} at minimum")
                         break
+
+                    elif ar_stable and state.sigma > sigma_min * 4:
+                        # Phase transition: R=0 achieved, switch to KL refinement
+                        old_sigma = state.sigma
+                        state.sigma = max(sigma_min, state.sigma * sigma_decay * sigma_decay)
+                        rounds_since_decay = 0
+                        best_r_at_last_decay = 0
+                        print(f"  [cyan]Phase transition[/] — R=0 confirmed, "
+                              f"refining KL. σ: {old_sigma:.4f} → {state.sigma:.4f}")
+
+                    elif not ar_stable:
+                        # R=0 but AR is diverging — keep optimizing to find
+                        # a configuration that preserves trajectory quality
+                        print(f"  [yellow]R=0 but AR slope {ar_slope:.6f} > threshold "
+                              f"— continuing to find AR-stable solution[/]")
 
         # Save checkpoint every 10 rounds
         if (round_num + 1) % 10 == 0:
@@ -955,6 +1264,8 @@ def run_federated_annealing(
 
     # ── Report ─────────────────────────────────────────────────────
     print(f"\n[bold]=== Federated Annealing Complete ===[/]")
+    print(f"Strategy: {strategy.upper()}"
+          f"{f' (pop={pop_size})' if strategy == 'es' else ''}")
     print(f"Total time: {total_elapsed:.0f}s ({total_elapsed / 3600:.1f}h)")
     print(f"Rounds: {state.round_num + 1}")
     print(f"Final σ: {state.sigma:.4f}")
@@ -1063,7 +1374,7 @@ def _write_to_sqlite(state, eval_result, settings, checkpoint_dir, target_layers
             "wave_cycle": state.round_num,
             "layer_weights": {str(k): v for k, v in state.best_weights.items()},
             "n_active_layers": len(state.best_weights),
-            "optimizer": "federated_annealing",
+            "optimizer": f"federated_annealing_{settings.anneal_strategy}",
             "sigma_final": state.sigma,
             "rounds": state.round_num + 1,
             "index": f"anneal_r{state.round_num + 1}",

@@ -419,6 +419,16 @@ class Settings(BaseSettings):
     anneal_ar_probe_mean_threshold: float = 0.10    # reject if mean AR KL > this
     anneal_ar_probe_seed: int = 42                  # fixed seed for deterministic base generation
 
+    # Evolutionary strategy — alternative to single-chain SA
+    # ES evaluates a population of candidates per round instead of one.
+    # Same total prompt evaluations, but 10x more information per round.
+    anneal_strategy: str = "sa"                     # "sa" = simulated annealing, "es" = evolutionary strategy
+    anneal_es_population: int = 10                  # number of candidates per round
+    anneal_es_prompts_per_candidate: int = 12       # bad prompts per candidate (canaries added on top)
+    anneal_es_elite_count: int = 1                  # unmutated copies of best (elitism)
+    anneal_es_crossover_rate: float = 0.2           # probability of layer-level crossover per layer
+    anneal_es_selection_ratio: float = 0.5          # fraction of population to keep each round
+
     gpus: list[int] | None = Field(
         default=None,
         description=(

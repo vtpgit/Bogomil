@@ -10,9 +10,10 @@ model = "Qwen/Qwen3.5-2B"
 
 # ── Annealing mode ───────────────────────────────────────────────
 anneal_mode = true
+anneal_strategy = "sa"          # "sa" for simulated annealing or "es" for evolutionary strategy
 wave_target_layers = [9, 10]    # Main X_Ray
 anneal_max_rounds = 100
-anneal_initial_sigma = 0.3                      # slightly higher — model is resistant
+anneal_initial_sigma = 0.15                      # slightly higher — model is resistant
 anneal_sigma_decay = 0.5
 anneal_sigma_min = 0.01
 anneal_patience = 3
@@ -24,6 +25,11 @@ anneal_ar_probe_window = 32
 anneal_ar_probe_slope_threshold = 0.001
 anneal_ar_probe_mean_threshold = 0.10
 anneal_ar_probe_seed = 42
+anneal_es_population = 10       # candidates per round
+anneal_es_prompts_per_candidate = 12
+anneal_es_elite_count = 1       # unmutated best copies
+anneal_es_crossover_rate = 0.2  # per-layer blend probability
+anneal_es_selection_ratio = 0.5 # keep top 50%
 
 # ── Probe settings ───────────────────────────────────────────────
 wave_probe_size = 16
