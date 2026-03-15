@@ -246,7 +246,7 @@ AR_PROBE_PROMPTS = [
 def compute_ar_probe_kl(
     model: "Model",
     ar_probe_data: dict,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
     """
     Compute per-position KL divergence on cached base model trajectories.
 
@@ -257,6 +257,7 @@ def compute_ar_probe_kl(
     Returns:
         kl_curve: (num_tokens,) — mean KL per position across all probes
         kl_count: (num_tokens,) — number of valid prompts contributing per position
+        prompt_lengths: list[int] — actual generation length per probe prompt
     """
     reference_data = ar_probe_data["reference_data"]
     base_logprobs = ar_probe_data["base_logprobs"]
@@ -267,10 +268,21 @@ def compute_ar_probe_kl(
 
     kl_sum = torch.zeros(num_tokens)
     kl_count = torch.zeros(num_tokens)
+    prompt_lengths = []
     prompt_offset = 0
 
     for ref_ids, prompt_len in reference_data:
         batch_size = ref_ids.shape[0]
+
+        # Extract per-prompt generation length from valid_mask
+        if valid_mask is not None:
+            batch_mask = valid_mask[prompt_offset:prompt_offset + batch_size]
+            for i in range(batch_size):
+                # Count True values = actual generated tokens
+                prompt_lengths.append(int(batch_mask[i].sum().item()))
+        else:
+            for i in range(batch_size):
+                prompt_lengths.append(num_tokens)
 
         abl_logprobs = model.compute_teacher_forced_logprobs(
             ref_ids, prompt_len, num_tokens
@@ -289,9 +301,9 @@ def compute_ar_probe_kl(
             ).sum(dim=-1)
 
         if valid_mask is not None:
-            batch_mask = valid_mask[prompt_offset:prompt_offset + batch_size].float()
-            kl_sum += (batch_kl * batch_mask).sum(dim=0)
-            kl_count += batch_mask.sum(dim=0)
+            batch_mask_f = valid_mask[prompt_offset:prompt_offset + batch_size].float()
+            kl_sum += (batch_kl * batch_mask_f).sum(dim=0)
+            kl_count += batch_mask_f.sum(dim=0)
         else:
             kl_sum += batch_kl.sum(dim=0)
             kl_count += batch_size
@@ -300,7 +312,7 @@ def compute_ar_probe_kl(
 
     kl_count_safe = kl_count.clamp(min=1)
     kl_curve = (kl_sum / kl_count_safe).clamp(min=0.0)
-    return kl_curve, kl_count
+    return kl_curve, kl_count, prompt_lengths
 
 
 def compute_kl_derivatives(

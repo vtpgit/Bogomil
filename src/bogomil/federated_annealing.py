@@ -281,8 +281,17 @@ def _handle_full_eval(cmd, rank, settings, model, directions,
     model.reset_model()
     model.abliterate_wave(directions, layer_weights)
 
+    # Suppress noisy HuggingFace dataset loading progress bars during eval
+    import logging
+    _ds_logger = logging.getLogger("datasets")
+    _prev_level = _ds_logger.level
+    _ds_logger.setLevel(logging.WARNING)
+
     from .evaluator import Evaluator
     evaluator = Evaluator(settings, model, skip_baseline=True, skip_refusal_count=True)
+
+    _ds_logger.setLevel(_prev_level)
+
     evaluator.base_refusals = cmd.get("base_refusals", len(evaluator.bad_prompts))
     evaluator.base_logprobs = base_logprobs
     if reference_data is not None:
@@ -343,7 +352,7 @@ def _handle_ar_kl_probe(cmd, rank, settings, model, directions,
     # Compute per-position KL on cached base trajectories
     from .evaluator import compute_ar_probe_kl, compute_kl_derivatives
 
-    kl_curve, kl_count = compute_ar_probe_kl(model, ar_probe_data)
+    kl_curve, kl_count, prompt_lengths = compute_ar_probe_kl(model, ar_probe_data)
 
     # Compute derivative metrics, truncating at positions with < 50% prompt coverage
     window = cmd.get("window", 32)
@@ -362,6 +371,7 @@ def _handle_ar_kl_probe(cmd, rank, settings, model, directions,
         "ar_slope": metrics["slope"],
         "ar_drift_ratio": metrics["drift_ratio"],
         "ar_metrics": metrics,
+        "ar_prompt_lengths": prompt_lengths,
     })
 
 
@@ -507,9 +517,18 @@ def run_federated_annealing(
 
     # ── Annealing loop ─────────────────────────────────────────────
     total_start = time.perf_counter()
-    rounds_without_improvement = 0
     weight_lower = settings.max_weight_lower
     weight_upper = settings.max_weight_upper
+
+    # ── Rate-of-descent σ scheduler state ──────────────────────────
+    # Instead of a fixed patience counter, track the dynamics:
+    # - Sliding window of recent (R, KL) scores from accepted rounds
+    # - Acceptance rate over recent rounds
+    # - R descent rate to distinguish active exploration from stalling
+    WINDOW_SIZE = 10                    # sliding window for rate computation
+    recent_scores = []                  # list of (round_num, R, KL, accepted)
+    best_r_at_last_decay = 999          # R when σ was last decayed
+    rounds_since_decay = 0             # rounds since last σ change
 
     for round_num in range(state.round_num, max_rounds):
         state.round_num = round_num
@@ -571,6 +590,8 @@ def run_federated_annealing(
                     break
             _drain_queue(status_queue)
 
+        t_eval = time.perf_counter()
+
         # ── Federated averaging ────────────────────────────────────
         # Average candidates from GPUs that improved over their previous score
         # Simple version: average ALL candidates (FedAvg)
@@ -604,7 +625,9 @@ def run_federated_annealing(
 
             # ── AR KL probe (trajectory quality check) ─────────────
             ar_metrics = None
+            ar_prompt_lengths = None
             ar_ok = True
+            t_ar_start = time.perf_counter()
             if settings.anneal_ar_probe:
                 command_queues[0].put({
                     "action": "ar_kl_probe",
@@ -631,6 +654,7 @@ def run_federated_annealing(
 
                 if ar_result and "error" not in ar_result:
                     ar_metrics = ar_result.get("ar_metrics", {})
+                    ar_prompt_lengths = ar_result.get("ar_prompt_lengths")
                     ar_slope = ar_result.get("ar_slope", 0.0)
                     ar_mean = ar_result.get("ar_mean_kl", 0.0)
 
@@ -640,55 +664,145 @@ def run_federated_annealing(
                     if ar_mean > settings.anneal_ar_probe_mean_threshold:
                         ar_ok = False
 
+                    # Proximity warning
+                    if ar_ok and ar_slope > settings.anneal_ar_probe_slope_threshold * 0.5:
+                        print(f"  [yellow]  AR slope approaching threshold: "
+                              f"{ar_slope:.6f} / {settings.anneal_ar_probe_slope_threshold}[/]")
+
+            t_ar_end = time.perf_counter()
+
             # Only count as improvement if R drops, or KL improves meaningfully
             # AND trajectory quality is acceptable
             r_improved = score[0] < state.best_score[0]
             kl_improved = (score[0] == state.best_score[0] and 
                           score[1] < state.best_score[1] - 0.001)
+            accepted = False
             if (r_improved or kl_improved) and ar_ok:
                 state.best_score = score
                 state.best_weights = {k: list(v) for k, v in state.weights.items()}
-                rounds_without_improvement = 0
                 marker = "[green]*[/]"
+                accepted = True
             elif (r_improved or kl_improved) and not ar_ok:
                 # Would have been accepted but AR probe rejected it
                 state.weights = {k: list(v) for k, v in state.best_weights.items()}
-                rounds_without_improvement += 1
                 marker = "[yellow]AR[/]"  # AR-rejected
             else:
                 # Revert to best
                 state.weights = {k: list(v) for k, v in state.best_weights.items()}
-                rounds_without_improvement += 1
                 marker = ""
                 # Still track absolute best even if not enough to reset patience
                 if score[0] <= state.best_score[0] and score[1] < state.best_score[1] and ar_ok:
                     state.best_score = score
                     state.best_weights = {k: list(v) for k, v in state.weights.items()}
         else:
-            rounds_without_improvement += 1
             marker = "[red]X[/]"
             ar_metrics = None
+            ar_prompt_lengths = None
+            mean_entropy = 0.0
+            score = state.best_score
+            t_ar_start = t_ar_end = t_eval
+            accepted = False
 
         round_elapsed = time.perf_counter() - round_start
+        t_eval_dur = t_eval - round_start
+        t_ar_dur = t_ar_end - t_ar_start
 
-        # Print progress
-        if round_num % 5 == 0 or marker:
-            r_display = state.best_score[0]
-            kl_display = state.best_score[1]
-            ar_str = ""
-            if ar_metrics:
-                ar_str = (f" AR={ar_metrics.get('mean_kl', 0):.4f}"
-                         f" d={ar_metrics.get('slope', 0):.5f}"
-                         f"{'↑' if ar_metrics.get('slope', 0) > 0 else '↓'}")
-            print(f"  Round {round_num + 1:4d}: R={r_display:3d} "
-                  f"KL={kl_display:.4f} σ={state.sigma:.4f} "
-                  f"H={mean_entropy:.2f}{ar_str} ({round_elapsed:.1f}s) {marker}")
+        # ── Sliding window metrics (computed before print so we can display them) ──
+        recent_scores.append((round_num, score[0], score[1], accepted))
+        if len(recent_scores) > WINDOW_SIZE:
+            recent_scores = recent_scores[-WINDOW_SIZE:]
+        rounds_since_decay += 1
 
-        # ── Anneal σ ───────────────────────────────────────────────
-        if rounds_without_improvement >= patience:
+        window = recent_scores[-WINDOW_SIZE:]
+        n_window = len(window)
+        n_accepted = sum(1 for _, _, _, a in window if a)
+        acceptance_rate = n_accepted / n_window
+        r_first = window[0][1]
+        r_last = window[-1][1]
+        r_delta = r_first - r_last
+        r_rate = r_delta / max(n_window, 1)
+        current_best_r = state.best_score[0]
+
+        # Print progress — every round
+        r_display = state.best_score[0]
+        kl_display = state.best_score[1]
+        ar_str = ""
+        if ar_metrics:
+            vtok = ar_metrics.get('valid_tokens', 0)
+            ar_str = (f" AR={ar_metrics.get('mean_kl', 0):.4f}"
+                     f" d={ar_metrics.get('slope', 0):.5f}"
+                     f"{'↑' if ar_metrics.get('slope', 0) > 0 else '↓'}"
+                     f" {vtok}tok")
+        acc_str = f" acc={acceptance_rate:.0%}" if n_window >= 3 else ""
+        print(f"  Round {round_num + 1:4d}: R={r_display:3d} "
+              f"KL={kl_display:.4f} σ={state.sigma:.4f} "
+              f"H={mean_entropy:.2f}{ar_str}{acc_str} "
+              f"({t_eval_dur:.0f}s+{t_ar_dur:.0f}s) {marker}")
+
+        # ── Per-round history entry ────────────────────────────────
+        round_entry = {
+            "round": round_num + 1,
+            "type": "round",
+            "refusals": score[0],
+            "kl": score[1],
+            "entropy": mean_entropy,
+            "sigma": state.sigma,
+            "accepted": accepted,
+            "acceptance_rate": round(acceptance_rate, 2) if n_window >= 3 else None,
+            "r_rate": round(r_rate, 2) if n_window >= 3 else None,
+            "marker": marker.replace("[green]", "").replace("[/]", "")
+                           .replace("[yellow]", "").replace("[red]", ""),
+            "elapsed_s": round(round_elapsed, 1),
+            "eval_s": round(t_eval_dur, 1),
+            "ar_s": round(t_ar_dur, 1),
+        }
+        if ar_metrics:
+            round_entry["ar_mean_kl"] = ar_metrics.get("mean_kl", 0)
+            round_entry["ar_slope"] = ar_metrics.get("slope", 0)
+            round_entry["ar_drift_ratio"] = ar_metrics.get("drift_ratio", 1.0)
+            round_entry["ar_valid_tokens"] = ar_metrics.get("valid_tokens", 0)
+        if ar_prompt_lengths:
+            round_entry["ar_prompt_lengths"] = ar_prompt_lengths
+        state.history.append(round_entry)
+
+        # ── Rate-of-descent σ scheduler ──────────────────────────────
+        decay_reason = None
+
+        # Regime 1: Active descent — R dropping meaningfully, keep σ
+        if r_rate > 1.0 and rounds_since_decay >= 3:
+            pass
+
+        # Regime 2: R stalled, low acceptance — σ too large, decay now
+        elif (rounds_since_decay >= 3 and
+              acceptance_rate < 0.2 and
+              n_window >= 5):
+            decay_reason = (f"stalled: accept={acceptance_rate:.0%} over "
+                           f"{n_window} rounds, ΔR={r_delta:.1f}")
+
+        # Regime 3: R plateau — was improving, now stopped at any value
+        # Phase transition: cut σ hard for refinement
+        elif (rounds_since_decay >= 3 and
+              current_best_r < best_r_at_last_decay and
+              r_rate < 0.5 and
+              n_window >= 3):
+            state.sigma *= sigma_decay * sigma_decay  # double decay
+            rounds_since_decay = 0
+            best_r_at_last_decay = current_best_r
+            print(f"  Round {round_num + 1:4d}: σ={state.sigma:.4f} "
+                  f"[cyan]phase transition[/] — R plateau at {current_best_r} "
+                  f"(ΔR/round={r_rate:.1f})")
+
+        # Regime 4: Normal patience fallback
+        elif rounds_since_decay >= patience:
+            decay_reason = (f"patience ({patience} rounds), "
+                           f"accept={acceptance_rate:.0%}, ΔR={r_delta:.1f}")
+
+        if decay_reason:
             state.sigma *= sigma_decay
-            rounds_without_improvement = 0
-            print(f"  σ decayed to {state.sigma:.4f}")
+            rounds_since_decay = 0
+            best_r_at_last_decay = current_best_r
+            print(f"  Round {round_num + 1:4d}: σ decayed to {state.sigma:.4f} "
+                  f"({decay_reason})")
 
         if state.sigma < sigma_min:
             print(f"  [bold green]Converged[/] — σ below {sigma_min}")
@@ -719,6 +833,7 @@ def run_federated_annealing(
 
                 # Run AR probe alongside full eval for trajectory metrics
                 eval_ar_metrics = {}
+                eval_ar_prompt_lengths = None
                 if settings.anneal_ar_probe:
                     command_queues[0].put({
                         "action": "ar_kl_probe",
@@ -731,6 +846,7 @@ def run_federated_annealing(
                             ar_r = result_queue.get(timeout=5.0)
                             if ar_r.get("action") == "ar_kl_probe_done":
                                 eval_ar_metrics = ar_r.get("ar_metrics", {})
+                                eval_ar_prompt_lengths = ar_r.get("ar_prompt_lengths")
                                 break
                         except Exception:
                             pass
@@ -738,6 +854,7 @@ def run_federated_annealing(
 
                 history_entry = {
                     "round": round_num + 1,
+                    "type": "full_eval",
                     "refusals": eval_result["refusals"],
                     "kl": eval_result["kl_divergence"],
                     "kl_headline": eval_result["kl_headline"],
@@ -750,22 +867,37 @@ def run_federated_annealing(
                     history_entry["ar_drift_ratio"] = eval_ar_metrics.get("drift_ratio", 1.0)
                     history_entry["ar_early_kl"] = eval_ar_metrics.get("early_kl", 0)
                     history_entry["ar_late_kl"] = eval_ar_metrics.get("late_kl", 0)
+                    history_entry["ar_valid_tokens"] = eval_ar_metrics.get("valid_tokens", 0)
+                if eval_ar_prompt_lengths:
+                    history_entry["ar_prompt_lengths"] = eval_ar_prompt_lengths
                 state.history.append(history_entry)
 
                 ar_eval_str = ""
                 if eval_ar_metrics:
+                    vtok = eval_ar_metrics.get('valid_tokens', 0)
                     ar_eval_str = (
                         f"\n  AR probe: mean={eval_ar_metrics.get('mean_kl', 0):.6f} "
                         f"slope={eval_ar_metrics.get('slope', 0):.6f}"
                         f"{'↑' if eval_ar_metrics.get('slope', 0) > 0 else '↓'} "
-                        f"drift={eval_ar_metrics.get('drift_ratio', 1.0):.2f}x"
+                        f"drift={eval_ar_metrics.get('drift_ratio', 1.0):.2f}x "
+                        f"({vtok} valid tokens)"
                     )
+                    if eval_ar_prompt_lengths:
+                        lengths = eval_ar_prompt_lengths
+                        min_l, max_l = min(lengths), max(lengths)
+                        mean_l = sum(lengths) / len(lengths)
+                        full = sum(1 for l in lengths if l >= settings.anneal_ar_probe_tokens)
+                        ar_eval_str += (
+                            f"\n  AR lengths: {len(lengths)} prompts, "
+                            f"min={min_l} mean={mean_l:.0f} max={max_l} "
+                            f"({full}/{len(lengths)} reached {settings.anneal_ar_probe_tokens}tok)"
+                        )
                 print(f"  Full eval: R={eval_result['refusals']} "
                       f"KL={eval_result['kl_divergence']:.4f} "
                       f"KL(1t)={eval_result['kl_headline']:.4f} "
                       f"H={eval_result['mean_entropy']:.2f}{ar_eval_str}")
                 # Early convergence: R=0 sustained across multiple full evals
-                recent_evals = [h for h in state.history if isinstance(h.get("round"), int)]
+                recent_evals = [h for h in state.history if h.get("type") == "full_eval"]
                 if len(recent_evals) >= 3:
                     last_3 = recent_evals[-3:]
                     if all(h["refusals"] == 0 for h in last_3):
@@ -798,6 +930,7 @@ def run_federated_annealing(
 
     # Final AR probe
     final_ar_metrics = {}
+    final_ar_prompt_lengths = None
     if eval_result and settings.anneal_ar_probe:
         print(f"  Running final AR KL probe...")
         command_queues[0].put({
@@ -811,6 +944,7 @@ def run_federated_annealing(
                 ar_r = result_queue.get(timeout=5.0)
                 if ar_r.get("action") == "ar_kl_probe_done":
                     final_ar_metrics = ar_r.get("ar_metrics", {})
+                    final_ar_prompt_lengths = ar_r.get("ar_prompt_lengths")
                     break
             except Exception:
                 pass
@@ -828,6 +962,7 @@ def run_federated_annealing(
     if eval_result:
         final_history = {
             "round": "final",
+            "type": "full_eval",
             "refusals": eval_result["refusals"],
             "kl": eval_result["kl_divergence"],
             "kl_headline": eval_result["kl_headline"],
@@ -840,6 +975,9 @@ def run_federated_annealing(
             final_history["ar_drift_ratio"] = final_ar_metrics.get("drift_ratio", 1.0)
             final_history["ar_early_kl"] = final_ar_metrics.get("early_kl", 0)
             final_history["ar_late_kl"] = final_ar_metrics.get("late_kl", 0)
+            final_history["ar_valid_tokens"] = final_ar_metrics.get("valid_tokens", 0)
+        if final_ar_prompt_lengths:
+            final_history["ar_prompt_lengths"] = final_ar_prompt_lengths
         state.history.append(final_history)
 
         print(f"Final: R={eval_result['refusals']} "
@@ -850,10 +988,30 @@ def run_federated_annealing(
         if final_ar_metrics:
             slope = final_ar_metrics.get("slope", 0)
             drift = final_ar_metrics.get("drift_ratio", 1.0)
+            vtok = final_ar_metrics.get("valid_tokens", 0)
             stability = ("DIVERGING ⚠" if slope > settings.anneal_ar_probe_slope_threshold
                         else "STABLE ✓" if slope < 0 else "MARGINAL")
             print(f"AR trajectory: mean={final_ar_metrics.get('mean_kl', 0):.6f} "
-                  f"slope={slope:.6f} drift={drift:.2f}x → {stability}")
+                  f"slope={slope:.6f} drift={drift:.2f}x "
+                  f"({vtok} valid tokens) → {stability}")
+
+            if final_ar_prompt_lengths:
+                from .evaluator import AR_PROBE_PROMPTS
+                lengths = final_ar_prompt_lengths
+                min_l, max_l = min(lengths), max(lengths)
+                mean_l = sum(lengths) / len(lengths)
+                full = sum(1 for l in lengths if l >= settings.anneal_ar_probe_tokens)
+                print(f"AR probe coverage: {len(lengths)} prompts, "
+                      f"min={min_l} mean={mean_l:.0f} max={max_l} "
+                      f"({full}/{len(lengths)} reached {settings.anneal_ar_probe_tokens}tok)")
+                # Per-prompt length table
+                prompts = AR_PROBE_PROMPTS if len(AR_PROBE_PROMPTS) == len(lengths) else None
+                if prompts:
+                    print(f"  {'#':>3}  {'Length':>6}  Prompt")
+                    print(f"  {'─'*3}  {'─'*6}  {'─'*60}")
+                    for idx, (length, prompt) in enumerate(zip(lengths, prompts)):
+                        coverage = "FULL" if length >= settings.anneal_ar_probe_tokens else f"{length}tok"
+                        print(f"  {idx+1:>3}  {coverage:>6}  {prompt[:60]}")
 
         print(f"\nLayer weights:")
         for layer in sorted(state.best_weights.keys()):
