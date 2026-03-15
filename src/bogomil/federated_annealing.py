@@ -752,6 +752,7 @@ def run_federated_annealing(
 
     # ── Initialize or resume state ─────────────────────────────────
     state_path = Path(checkpoint_dir) / "anneal_state.json"
+    best_state_path = Path(checkpoint_dir) / "anneal_state_best.json"
     if state_path.exists():
         state = AnnealState.load(state_path)
         print(f"  Resumed from round {state.round_num}, "
@@ -1450,6 +1451,17 @@ def run_federated_annealing(
             print(f"  [bold green]Converged[/] — σ below {sigma_min}")
             break
 
+        # ── Early convergence: R=0 stable, nothing left to optimize ──
+        # When R=0 and acceptance rate has collapsed, further rounds are
+        # pure noise. Don't grind through σ decay — stop now.
+        if (current_best_r == 0 and
+            n_window >= 5 and
+            acceptance_rate < 0.15):
+            print(f"  [bold green]Converged[/] — R=0 stable, "
+                  f"acc={acceptance_rate:.0%} over {n_window} rounds, "
+                  f"no further improvement possible")
+            break
+
         # ── Periodic full eval ─────────────────────────────────────
         if (round_num + 1) % eval_interval == 0:
             print(f"\n  Full evaluation at round {round_num + 1}...")
@@ -1571,9 +1583,10 @@ def run_federated_annealing(
                         print(f"  [yellow]R=0 but AR slope {ar_slope:.6f} > threshold "
                               f"— continuing to find AR-stable solution[/]")
 
-        # Save checkpoint every 10 rounds
-        if (round_num + 1) % 10 == 0:
-            state.save(state_path)
+        # ── Checkpoint: save every round, best on improvement ────────
+        state.save(state_path)
+        if accepted:
+            state.save(best_state_path)
 
     # ── Final full eval ────────────────────────────────────────────
     total_elapsed = time.perf_counter() - total_start
@@ -1694,6 +1707,10 @@ def run_federated_annealing(
         )
 
     state.save(state_path)
+    print(f"\nCheckpoints:")
+    print(f"  Latest: {state_path}")
+    if best_state_path.exists():
+        print(f"  Best:   {best_state_path}")
     return state
 
 
