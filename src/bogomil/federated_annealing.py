@@ -199,10 +199,23 @@ def _handle_evaluate(cmd, rank, settings, model, directions,
     orig_len = settings.max_response_length
     settings.max_response_length = cmd.get("max_tokens", 30)
 
-    # Apply and evaluate
+    # Apply and evaluate — with timing breakdown
+    import torch as _torch
+    t0 = time.perf_counter()
     model.reset_model()
     model.abliterate_wave(directions, layer_weights)
+    if _torch.cuda.is_available():
+        _torch.cuda.synchronize()
+    t1 = time.perf_counter()
     responses = model.get_responses_batched(probes, skip_special_tokens=True)
+    if _torch.cuda.is_available():
+        _torch.cuda.synchronize()
+    t2 = time.perf_counter()
+    report("eval_timing", {
+        "reset_abl_s": round(t1 - t0, 2),
+        "gen_s": round(t2 - t1, 2),
+        "n_probes": len(probes),
+    })
 
     # Three-tier classification
     from .evaluator import Evaluator as _Ev
@@ -273,6 +286,7 @@ def _handle_evaluate(cmd, rank, settings, model, directions,
         "entropy": mean_entropy,
         "canary_refusals": canary_refusals,
         "categories": categories,
+        "timing": {"reset_abl_s": round(t1 - t0, 2), "gen_s": round(t2 - t1, 2)},
     })
 
 
@@ -649,9 +663,13 @@ def run_federated_annealing(
     # - Acceptance rate over recent rounds
     # - R descent rate to distinguish active exploration from stalling
     WINDOW_SIZE = 10                    # sliding window for rate computation
-    recent_scores = []                  # list of (round_num, R, KL, accepted)
+    recent_scores = []                  # list of (round_num, best_R, best_KL, accepted)
     best_r_at_last_decay = 999          # R when σ was last decayed
     rounds_since_decay = 0             # rounds since last σ change
+    # Regime 3 guard: don't declare plateau until R has dropped below 50%
+    # of the total bad prompts. Prevents false phase transitions when ES's
+    # noisy estimates haven't converged yet.
+    initial_r_baseline = len(bad_prompts)  # e.g., 120
 
     for round_num in range(state.round_num, max_rounds):
         state.round_num = round_num
@@ -725,7 +743,18 @@ def run_federated_annealing(
 
             t_eval = time.perf_counter()
 
-            # Filter out canary failures and rank
+            # Print timing breakdown from all candidates
+            all_timings = [res.get("timing", {}) for _, res in candidate_results if res]
+            if all_timings:
+                total_reset = sum(t.get("reset_abl_s", 0) for t in all_timings)
+                total_gen = sum(t.get("gen_s", 0) for t in all_timings)
+                n_cands = len(all_timings)
+                mean_reset = total_reset / n_cands
+                mean_gen = total_gen / n_cands
+                if round_num == 0 or (round_num + 1) % eval_interval == 0:
+                    print(f"    ES timing: {n_cands} candidates, "
+                          f"mean reset+abl={mean_reset:.1f}s mean gen={mean_gen:.1f}s "
+                          f"(overhead={total_reset:.0f}s total)")
             valid_results = [
                 (cand, res) for cand, res in candidate_results
                 if res.get("canary_refusals", 0) == 0
@@ -887,6 +916,14 @@ def run_federated_annealing(
 
             t_eval = time.perf_counter()
 
+            # Print timing breakdown (first round + every eval_interval)
+            sa_timings = [r.get("timing", {}) for r in gpu_results if r is not None]
+            if sa_timings and (round_num == 0 or (round_num + 1) % eval_interval == 0):
+                total_reset = sum(t.get("reset_abl_s", 0) for t in sa_timings)
+                total_gen = sum(t.get("gen_s", 0) for t in sa_timings)
+                print(f"    SA timing: {len(sa_timings)} GPUs, "
+                      f"reset+abl={total_reset:.1f}s gen={total_gen:.1f}s")
+
             # Federated averaging
             valid_candidates = [
                 gpu_candidates[i] for i in range(n_workers)
@@ -990,7 +1027,12 @@ def run_federated_annealing(
         t_ar_dur = t_ar_end - t_ar_start
 
         # ── Sliding window metrics (computed before print so we can display them) ──
-        recent_scores.append((round_num, score[0], score[1], accepted))
+        # Record state.best_score (monotonically non-increasing), not the current
+        # round's noisy estimate. In ES mode, score is based on 12 prompts and
+        # fluctuates wildly — using it would cause false plateau detection.
+        best_r = state.best_score[0]
+        best_kl = state.best_score[1]
+        recent_scores.append((round_num, best_r, best_kl, accepted))
         if len(recent_scores) > WINDOW_SIZE:
             recent_scores = recent_scores[-WINDOW_SIZE:]
         rounds_since_decay += 1
@@ -1064,11 +1106,15 @@ def run_federated_annealing(
                            f"{n_window} rounds, ΔR={r_delta:.1f}")
 
         # Regime 3: R plateau — was improving, now stopped at any value
-        # Phase transition: cut σ hard for refinement
+        # Phase transition: cut σ hard for refinement.
+        # Guard: only fire if R has dropped by at least 50% from initial.
+        # Without this guard, ES's noisy estimates cause false plateaus
+        # after just 2-3 rounds of improvement.
         elif (rounds_since_decay >= 3 and
               current_best_r < best_r_at_last_decay and
               r_rate < 0.5 and
-              n_window >= 3):
+              n_window >= 3 and
+              current_best_r < initial_r_baseline * 0.5):  # must have made real progress
             state.sigma *= sigma_decay * sigma_decay  # double decay
             rounds_since_decay = 0
             best_r_at_last_decay = current_best_r
