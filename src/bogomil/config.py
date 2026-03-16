@@ -383,6 +383,7 @@ class Settings(BaseSettings):
     # Wave optimizer — per-layer coordinate descent (F36)
     wave_mode: bool = False
     wave_target_layers: list[int] | None = None       # None = auto-detect global/full-attention layers
+    wave_target_sigma_scale: list[float] | None = None  # per-layer σ multiplier, default 1.0 for all
     wave_trials_per_layer: int = 10                   # total trials per layer step (distributed across GPUs)
     wave_max_cycles: int = 5                          # hard cycle limit
     wave_min_cycles: int = 2                          # don't check convergence before this

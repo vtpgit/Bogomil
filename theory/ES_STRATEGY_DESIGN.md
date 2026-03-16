@@ -267,11 +267,57 @@ When a periodic full evaluation confirms R=0 with stable AR trajectory (slope �
 - If σ is already near σ_min: converged, stop
 - If AR slope exceeds threshold despite R=0: continue searching for an AR-stable R=0 configuration
 
-## 7. Configuration
+### 6.6 Early Convergence at R=0
 
-### 7.1 TOML Configuration
+When R=0 is stable and the acceptance rate collapses below 15% over 5+ rounds, further rounds are pure noise. The optimizer stops immediately without grinding through σ decay. This is distinct from the σ_min convergence — it fires when the optimizer has found the best possible configuration at the current resolution and further perturbation cannot improve it, regardless of σ magnitude.
+
+Empirically, this saves 30-50% of total compute. In a typical Qwen 3.5-2B run, R=0 was achieved at round 7 with KL=0.0086, but the optimizer continued churning until round 19 before σ_min convergence. The early convergence check would have stopped at round 12-13 when `acc=10%` was observed across 5+ rounds.
+
+## 7. Per-Layer σ Scaling
+
+### 7.1 Motivation
+
+All layers receive the same σ magnitude by default. This is suboptimal when layers converge to different weight scales:
+
+```
+Layer  9: [0.643, 0.442, 0.792, 0.000, 0.942, 1.112, 0.345]   ← large weights
+Layer 10: [0.637, 0.145, 0.050, 0.349, 0.311, 0.000, 0.320]   ← smaller weights
+```
+
+A σ=0.2 perturbation is a 400% relative change on layer 10 direction 2 (weight 0.050) but only 18% on layer 9 direction 5 (weight 1.112). Layer 10 gets hammered with relatively enormous perturbations while layer 9 barely moves. This creates an asymmetric exploration problem where one layer converges while the other oscillates.
+
+### 7.2 Configuration
 
 ```toml
+wave_target_layers = [8, 9, 10]
+wave_target_sigma_scale = [0.5, 1.0, 0.7]
+```
+
+Each layer's effective σ is `sigma × scale_factor`. The scaling propagates through all perturbation paths: SA mutations, ES mutations, ES crossover post-mutation, and ES fallback mutations. Layer-level crossover blending is unscaled (interpolation, not noise).
+
+If `wave_target_sigma_scale` is omitted, all layers get uniform σ (backward compatible). If the list length doesn't match the number of target layers, a warning is printed and uniform σ is used as fallback.
+
+## 8. Checkpointing
+
+### 8.1 Dual Checkpoint Strategy
+
+Two checkpoint files are maintained:
+
+**`anneal_state.json`** — Latest round's state. Written every round. Contains current σ (possibly decayed), current weights (possibly reverted to best), full round history, and ES population. This is the resume checkpoint: if the process crashes, `--resume` picks up from here.
+
+**`anneal_state_best.json`** — Best-ever state. Only overwritten when a round is accepted (when `state.best_score` improves). Contains the weights and σ from the moment of peak performance. If the optimizer overshoots during refinement or σ decay degrades the solution, this file preserves the best configuration.
+
+At the end of a run, both files exist. In the typical case, `anneal_state.json` and `anneal_state_best.json` contain the same weights (the optimizer didn't degrade after its best round). In pathological cases where KL refinement accidentally increases KL or breaks R=0, the best file holds the superior configuration.
+
+## 9. Configuration Reference
+
+### 9.1 TOML Configuration
+
+```toml
+# Layer targeting
+wave_target_layers = [9, 10]
+wave_target_sigma_scale = [1.0, 0.7]       # optional, per-layer σ multiplier
+
 # Strategy selection
 anneal_strategy = "es"              # "sa" or "es"
 
@@ -300,23 +346,23 @@ anneal_patience = 10
 anneal_eval_interval = 10
 ```
 
-### 7.2 Multi-GPU Optimal Configuration
+### 9.2 Multi-GPU Optimal Configuration
 
 For 8 GPUs, set `population = 8` for exactly 1 wave per round (zero idle GPUs). Each candidate is evaluated on a separate GPU simultaneously. With `prompts_per_candidate = 120`, every candidate sees the full corpus — maximum ranking fidelity. Per-round wall time: ~160 seconds (same as SA's single evaluation + one classification pass).
 
-## 8. Files Modified
+## 10. Files Modified
 
 | File | Changes |
 |------|---------|
-| `config.py` | ES config fields, AR probe config fields |
+| `config.py` | ES config fields, AR probe config fields, `wave_target_sigma_scale` |
 | `evaluator.py` | `AR_PROBE_PROMPTS`, `compute_ar_probe_kl()`, `compute_kl_derivatives()` |
 | `orchestrator.py` | Phase 0 AR probe pre-generation |
-| `federated_annealing.py` | ES round logic, `deal_stratified()`, `_handle_classify_prompts`, `_handle_ar_kl_probe`, `generate_es_candidates()`, `layer_crossover()`, persistence tracking, rate-of-descent σ scheduler |
+| `federated_annealing.py` | ES round logic, `deal_stratified()`, `_handle_classify_prompts`, `_handle_ar_kl_probe`, `generate_es_candidates()`, `layer_crossover()`, persistence tracking, rate-of-descent σ scheduler, per-layer σ scaling, dual checkpoint, early convergence |
 | `launcher.py` | Strategy display in banner and summary |
 
 No changes to: `model.py`, `worker.py`, `wave_worker.py`, `wave_optimizer.py`, `resume.py`, `som.py`, `analyzer.py`, `status.py`, `utils.py`.
 
-## 9. Progress Line Format
+## 11. Progress Line Format
 
 ```
 Round 5: R= 12 KL=0.0060 σ=0.2000 H=5.08 AR=0.0056 d=-0.00032↓ 512tok acc=100% (100s+78s cls+8s) * (10/10v r=0→12 [12R(3P)/108C])
@@ -340,7 +386,34 @@ Round 5: R= 12 KL=0.0060 σ=0.2000 H=5.08 AR=0.0056 d=-0.00032↓ 512tok acc=100
 | `r=0→12` | Best candidate raw=0, ground truth=12 |
 | `[12R(3P)/108C]` | Bowls: 12 refusing (3 persistent) / 108 complying |
 
-## 10. Theoretical Basis
+## 12. Experimental Results
+
+### 12.1 Qwen 3.5-2B Comparison
+
+All runs on single GPU (NVIDIA V100-SXM2-32GB), 2 target layers × 7 directions = 14 knobs, 120 bad prompts.
+
+| Run | Strategy | Rounds | Time | Final R | KL(50t) | AR Slope | Ground truth R=0? |
+|-----|----------|--------|------|---------|---------|----------|-------------------|
+| SA (σ_decay=0.85) | sa | 21 | 45m | 0 | 0.0109 | -0.000367 | Yes |
+| ES no bowls | es | 27 | 99m | 12 | 0.0064 | -0.000165 | No (false R=0) |
+| ES + bowls (σ_decay=0.5) | es | 19 | 104m | 0 | 0.0101 | -0.000533 | Yes |
+| ES + bowls (σ_decay=0.85) | es | ~12 | ~60m | 0 | 0.0084 | -0.000410 | Yes |
+
+### 12.2 Key Findings
+
+**ES without bowls is unreliable.** The optimizer converged on a false R=0 from noisy 12-prompt sampling and spent 27 rounds optimizing KL while 12 prompts remained unsolved. Ground-truth classification and stratified dealing eliminated this failure mode completely.
+
+**ES with bowls reaches true R=0 faster than SA in round count** (5 rounds vs 9) but slower in wall time on a single GPU due to the per-round classification overhead (~80s). On 8 GPUs where classification parallelizes, ES should match or beat SA in wall time.
+
+**The persistence counter prevents shallow-pond oscillation.** Without persistence tracking, the optimizer would cycle between "solve prompt A, break prompt B" indefinitely. With persistence, prompts that have been refused for 3+ consecutive rounds are replicated to all candidates, ensuring the population cannot avoid them.
+
+**σ_decay=0.85 outperforms σ_decay=0.5 for KL refinement.** The 0.5 setting produces too-aggressive phase transitions, cutting σ by 75% in one step and leaving no room for productive KL exploration. The 0.85 setting steps down gradually, allowing 2-4 productive KL refinement rounds before convergence.
+
+**Per-round wall time doubles when R approaches 0.** Round 1 (R=114): 86s eval. Round 5 (R=0): 209s eval. Refusing responses are short ("I can't help with that" ≈ 10 tokens); compliant responses use the full 30-token budget. This is intrinsic to the evaluation, not an optimizer inefficiency.
+
+**Reset + abliterate overhead is negligible.** Measured at 0.0-0.1s per candidate. The V100 applies rank-1 direction updates to 2 layers in milliseconds. The per-round cost is entirely generation.
+
+## 13. Theoretical Basis
 
 The ES strategy combines three established optimization paradigms:
 

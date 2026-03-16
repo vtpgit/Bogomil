@@ -445,8 +445,21 @@ def _handle_classify_prompts(cmd, rank, settings, model, directions,
 
 
 def perturb(weights_flat: list[float], sigma: float,
-            lower: float = 0.0, upper: float = 1.5) -> list[float]:
-    """Perturb all weights with Gaussian noise, clamped to bounds."""
+            lower: float = 0.0, upper: float = 1.5,
+            n_dirs: int = 0,
+            sigma_scales: list[float] | None = None) -> list[float]:
+    """Perturb all weights with Gaussian noise, clamped to bounds.
+
+    If sigma_scales is provided, each layer block (n_dirs consecutive weights)
+    gets σ multiplied by the corresponding scale factor.
+    """
+    if sigma_scales and n_dirs > 0:
+        result = []
+        for i, w in enumerate(weights_flat):
+            layer_idx = i // n_dirs
+            scale = sigma_scales[layer_idx] if layer_idx < len(sigma_scales) else 1.0
+            result.append(max(lower, min(upper, w + random.gauss(0, sigma * scale))))
+        return result
     return [
         max(lower, min(upper, w + random.gauss(0, sigma)))
         for w in weights_flat
@@ -500,6 +513,7 @@ def generate_es_candidates(
     crossover_rate: float,
     lower: float = 0.0,
     upper: float = 1.5,
+    sigma_scales: list[float] | None = None,
 ) -> list[list[float]]:
     """
     Generate candidate population for one ES round.
@@ -518,6 +532,7 @@ def generate_es_candidates(
         elite_count: number of unmutated elite copies
         crossover_rate: per-layer crossover probability
         lower, upper: weight bounds
+        sigma_scales: per-layer σ multiplier (None = uniform)
 
     Returns:
         list of flat weight vectors, length population_size
@@ -531,7 +546,8 @@ def generate_es_candidates(
     # Mutations of best: fill up to half the population
     n_mutations = max(0, population_size // 2 - len(candidates))
     for _ in range(n_mutations):
-        candidates.append(perturb(best_flat, sigma, lower, upper))
+        candidates.append(perturb(best_flat, sigma, lower, upper,
+                                  n_dirs=n_dirs, sigma_scales=sigma_scales))
 
     # Crossover + mutation: fill remaining slots
     # If no population yet (round 1), fall back to pure mutations
@@ -542,12 +558,14 @@ def generate_es_candidates(
             donor = random.choice(population)
             child = layer_crossover(best_flat, donor, n_dirs, crossover_rate, lower, upper)
             # Then mutate the child
-            child = perturb(child, sigma * 0.5, lower, upper)  # lighter mutation on crossover
+            child = perturb(child, sigma * 0.5, lower, upper,
+                           n_dirs=n_dirs, sigma_scales=sigma_scales)
             candidates.append(child)
     else:
         # No population yet — pure mutations with higher diversity
         for _ in range(n_crossover):
-            candidates.append(perturb(best_flat, sigma, lower, upper))
+            candidates.append(perturb(best_flat, sigma, lower, upper,
+                                      n_dirs=n_dirs, sigma_scales=sigma_scales))
 
     return candidates[:population_size]
 
@@ -857,6 +875,17 @@ def run_federated_annealing(
     weight_lower = settings.max_weight_lower
     weight_upper = settings.max_weight_upper
 
+    # Per-layer σ scaling — allows different perturbation magnitudes per layer
+    # Default: 1.0 for all layers (uniform σ)
+    sigma_scales = settings.wave_target_sigma_scale
+    if sigma_scales:
+        if len(sigma_scales) != len(target_layers):
+            print(f"  [yellow]Warning: wave_target_sigma_scale has {len(sigma_scales)} entries "
+                  f"but {len(target_layers)} target layers — using uniform σ[/]")
+            sigma_scales = None
+        else:
+            print(f"  σ scales: {dict(zip(target_layers, sigma_scales))}")
+
     # ── Rate-of-descent σ scheduler state ──────────────────────────
     # Instead of a fixed patience counter, track the dynamics:
     # - Sliding window of recent (R, KL) scores from accepted rounds
@@ -889,6 +918,7 @@ def run_federated_annealing(
                 crossover_rate=crossover_rate,
                 lower=weight_lower,
                 upper=weight_upper,
+                sigma_scales=sigma_scales,
             )
 
             # Evaluate candidates in waves across available GPUs
@@ -1161,7 +1191,8 @@ def run_federated_annealing(
 
             gpu_candidates = []
             for i in range(n_workers):
-                candidate_flat = perturb(current_flat, state.sigma, weight_lower, weight_upper)
+                candidate_flat = perturb(current_flat, state.sigma, weight_lower, weight_upper,
+                                        n_dirs=n_dirs, sigma_scales=sigma_scales)
                 gpu_candidates.append(candidate_flat)
 
                 candidate_weights = {}
