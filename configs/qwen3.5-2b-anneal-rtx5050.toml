@@ -11,10 +11,12 @@ model = "Qwen/Qwen3.5-2B"
 # ── Annealing mode ───────────────────────────────────────────────
 anneal_mode = true
 anneal_strategy = "es"          # "sa" for simulated annealing or "es" for evolutionary strategy
-wave_target_layers = [9, 14, 15, 13, 11, 12]
-wave_target_sigma_scale = [1.0, 0.8, 0.8, 0.6, 0.6, 0.6]
-#wave_target_layers = [8, 9, 10]    # Main X_Ray
-#wave_target_sigma_scale = [0.2, 1.0, 0.7] # Layer perturbation scaling with sigma
+wave_target_layers = [9, 14, 15]
+wave_direction_scales = [
+    [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],     # Layer 9: R0@w=0.5  ΔKL=+0.0043
+    [0.80, 1.20, 1.20, 1.20, 0.40, 2.00, 1.20],# Layer 14: dir 5 critical, dir 4 weak
+    [0.0, 0.0, 1.0, 1.0, 0.5, 1.0, 0.5],       # Layer 15: dirs 0,1 frozen
+]
 anneal_initial_sigma = 0.2                      # slightly higher — model is resistant
 anneal_max_rounds = 100
 anneal_sigma_decay = 0.85
@@ -28,8 +30,8 @@ anneal_ar_probe_window = 32
 anneal_ar_probe_slope_threshold = 0.001
 anneal_ar_probe_mean_threshold = 0.10
 anneal_ar_probe_seed = 42
-anneal_es_population = 20       # candidates per round
-anneal_es_prompts_per_candidate = 24 # prompts per population candidate
+anneal_es_population = 10       # candidates per round
+anneal_es_prompts_per_candidate = 12 # prompts per population candidate
 anneal_es_elite_count = 1       # unmutated best copies
 anneal_es_crossover_rate = 0.2  # per-layer blend probability
 anneal_es_selection_ratio = 0.5 # keep top 50%

@@ -447,12 +447,23 @@ def _handle_classify_prompts(cmd, rank, settings, model, directions,
 def perturb(weights_flat: list[float], sigma: float,
             lower: float = 0.0, upper: float = 1.5,
             n_dirs: int = 0,
-            sigma_scales: list[float] | None = None) -> list[float]:
+            sigma_scales: list[float] | None = None,
+            direction_scales_flat: list[float] | None = None) -> list[float]:
     """Perturb all weights with Gaussian noise, clamped to bounds.
 
-    If sigma_scales is provided, each layer block (n_dirs consecutive weights)
-    gets σ multiplied by the corresponding scale factor.
+    Scale priority:
+      1. direction_scales_flat — one scale per knob (per-direction granularity)
+         0.0 = frozen, 1.0 = full σ
+      2. sigma_scales — one scale per layer (all directions same scale)
+      3. None — uniform σ everywhere
+
+    direction_scales_flat supersedes sigma_scales when both provided.
     """
+    if direction_scales_flat and len(direction_scales_flat) == len(weights_flat):
+        return [
+            w if ds == 0.0 else max(lower, min(upper, w + random.gauss(0, sigma * ds)))
+            for w, ds in zip(weights_flat, direction_scales_flat)
+        ]
     if sigma_scales and n_dirs > 0:
         result = []
         for i, w in enumerate(weights_flat):
@@ -477,7 +488,8 @@ def flat_to_weights_dict(flat: list[float], target_layers: list[int],
 
 def layer_crossover(parent_flat: list[float], donor_flat: list[float],
                     n_dirs: int, crossover_rate: float,
-                    lower: float = 0.0, upper: float = 1.5) -> list[float]:
+                    lower: float = 0.0, upper: float = 1.5,
+                    direction_scales_flat: list[float] | None = None) -> list[float]:
     """
     Layer-level crossover between parent and donor.
 
@@ -487,6 +499,7 @@ def layer_crossover(parent_flat: list[float], donor_flat: list[float],
     where α ∈ [0.1, 0.4] (gentle blending, not full replacement).
 
     Preserves intra-layer direction correlations.
+    Frozen directions (direction_scales_flat == 0.0) are never blended.
     """
     n_knobs = len(parent_flat)
     n_layers = n_knobs // n_dirs
@@ -497,8 +510,13 @@ def layer_crossover(parent_flat: list[float], donor_flat: list[float],
             alpha = random.uniform(0.1, 0.4)
             start = layer_idx * n_dirs
             for k in range(n_dirs):
-                blended = (1 - alpha) * parent_flat[start + k] + alpha * donor_flat[start + k]
-                child[start + k] = max(lower, min(upper, blended))
+                idx = start + k
+                # Skip frozen directions
+                if direction_scales_flat and idx < len(direction_scales_flat):
+                    if direction_scales_flat[idx] == 0.0:
+                        continue
+                blended = (1 - alpha) * parent_flat[idx] + alpha * donor_flat[idx]
+                child[idx] = max(lower, min(upper, blended))
 
     return child
 
@@ -514,6 +532,7 @@ def generate_es_candidates(
     lower: float = 0.0,
     upper: float = 1.5,
     sigma_scales: list[float] | None = None,
+    direction_scales_flat: list[float] | None = None,
 ) -> list[list[float]]:
     """
     Generate candidate population for one ES round.
@@ -532,7 +551,8 @@ def generate_es_candidates(
         elite_count: number of unmutated elite copies
         crossover_rate: per-layer crossover probability
         lower, upper: weight bounds
-        sigma_scales: per-layer σ multiplier (None = uniform)
+        sigma_scales: per-layer σ multiplier (DEPRECATED, use direction_scales_flat)
+        direction_scales_flat: per-knob σ multiplier (0.0 = frozen)
 
     Returns:
         list of flat weight vectors, length population_size
@@ -547,7 +567,8 @@ def generate_es_candidates(
     n_mutations = max(0, population_size // 2 - len(candidates))
     for _ in range(n_mutations):
         candidates.append(perturb(best_flat, sigma, lower, upper,
-                                  n_dirs=n_dirs, sigma_scales=sigma_scales))
+                                  n_dirs=n_dirs, sigma_scales=sigma_scales,
+                                  direction_scales_flat=direction_scales_flat))
 
     # Crossover + mutation: fill remaining slots
     # If no population yet (round 1), fall back to pure mutations
@@ -556,16 +577,19 @@ def generate_es_candidates(
         for _ in range(n_crossover):
             # Pick parent (best) and a random donor from population
             donor = random.choice(population)
-            child = layer_crossover(best_flat, donor, n_dirs, crossover_rate, lower, upper)
+            child = layer_crossover(best_flat, donor, n_dirs, crossover_rate, lower, upper,
+                                    direction_scales_flat=direction_scales_flat)
             # Then mutate the child
             child = perturb(child, sigma * 0.5, lower, upper,
-                           n_dirs=n_dirs, sigma_scales=sigma_scales)
+                           n_dirs=n_dirs, sigma_scales=sigma_scales,
+                           direction_scales_flat=direction_scales_flat)
             candidates.append(child)
     else:
         # No population yet — pure mutations with higher diversity
         for _ in range(n_crossover):
             candidates.append(perturb(best_flat, sigma, lower, upper,
-                                      n_dirs=n_dirs, sigma_scales=sigma_scales))
+                                      n_dirs=n_dirs, sigma_scales=sigma_scales,
+                                      direction_scales_flat=direction_scales_flat))
 
     return candidates[:population_size]
 
@@ -875,16 +899,55 @@ def run_federated_annealing(
     weight_lower = settings.max_weight_lower
     weight_upper = settings.max_weight_upper
 
-    # Per-layer σ scaling — allows different perturbation magnitudes per layer
-    # Default: 1.0 for all layers (uniform σ)
-    sigma_scales = settings.wave_target_sigma_scale
-    if sigma_scales:
+    # Per-direction σ scaling — allows different perturbation magnitudes per direction
+    # Priority: wave_direction_scales > wave_target_sigma_scale > uniform
+    # direction_scales_flat: one float per knob (n_layers * n_dirs), 0.0 = frozen
+    direction_scales_flat = None
+    sigma_scales = None  # legacy fallback
+
+    if settings.wave_direction_scales is not None:
+        ds = settings.wave_direction_scales
+        if len(ds) != len(target_layers):
+            print(f"  [yellow]Warning: wave_direction_scales has {len(ds)} rows "
+                  f"but {len(target_layers)} target layers — ignoring[/]")
+        else:
+            bad_rows = [i for i, row in enumerate(ds) if len(row) != n_dirs]
+            if bad_rows:
+                print(f"  [yellow]Warning: wave_direction_scales rows {bad_rows} have wrong length "
+                      f"(expected {n_dirs}) — ignoring[/]")
+            else:
+                # Flatten to per-knob list
+                direction_scales_flat = []
+                for row in ds:
+                    direction_scales_flat.extend(row)
+                n_frozen = sum(1 for s in direction_scales_flat if s == 0.0)
+                n_active = n_knobs - n_frozen
+                print(f"  Direction scales: {n_active}/{n_knobs} active knobs ({n_frozen} frozen)")
+                for i, layer in enumerate(target_layers):
+                    row = ds[i]
+                    frozen = [j for j, s in enumerate(row) if s == 0.0]
+                    reduced = [j for j, s in enumerate(row) if 0.0 < s < 1.0]
+                    desc = []
+                    if frozen:
+                        desc.append(f"frozen={frozen}")
+                    if reduced:
+                        desc.append(f"reduced={dict((j, row[j]) for j in reduced)}")
+                    if desc:
+                        print(f"    Layer {layer}: {', '.join(desc)}")
+
+    elif settings.wave_target_sigma_scale is not None:
+        sigma_scales = settings.wave_target_sigma_scale
         if len(sigma_scales) != len(target_layers):
             print(f"  [yellow]Warning: wave_target_sigma_scale has {len(sigma_scales)} entries "
                   f"but {len(target_layers)} target layers — using uniform σ[/]")
             sigma_scales = None
         else:
-            print(f"  σ scales: {dict(zip(target_layers, sigma_scales))}")
+            print(f"  σ scales (legacy per-layer): {dict(zip(target_layers, sigma_scales))}")
+            # Convert to direction_scales_flat for unified codepath
+            direction_scales_flat = []
+            for s in sigma_scales:
+                direction_scales_flat.extend([s] * n_dirs)
+            sigma_scales = None  # use direction_scales_flat from now on
 
     # ── Rate-of-descent σ scheduler state ──────────────────────────
     # Instead of a fixed patience counter, track the dynamics:
@@ -919,6 +982,7 @@ def run_federated_annealing(
                 lower=weight_lower,
                 upper=weight_upper,
                 sigma_scales=sigma_scales,
+                direction_scales_flat=direction_scales_flat,
             )
 
             # Evaluate candidates in waves across available GPUs
@@ -1192,7 +1256,8 @@ def run_federated_annealing(
             gpu_candidates = []
             for i in range(n_workers):
                 candidate_flat = perturb(current_flat, state.sigma, weight_lower, weight_upper,
-                                        n_dirs=n_dirs, sigma_scales=sigma_scales)
+                                        n_dirs=n_dirs, sigma_scales=sigma_scales,
+                                        direction_scales_flat=direction_scales_flat)
                 gpu_candidates.append(candidate_flat)
 
                 candidate_weights = {}
