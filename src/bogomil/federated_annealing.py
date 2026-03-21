@@ -1683,6 +1683,13 @@ def run_federated_annealing(
         state.save(state_path)
         if accepted:
             state.save(best_state_path)
+            # Write best-so-far to SQLite so resume/chat works even if run crashes
+            _write_to_sqlite(
+                state,
+                {"refusals": state.best_score[0], "kl": state.best_score[1]},
+                settings, checkpoint_dir, target_layers,
+                ar_metrics=ar_metrics if ar_metrics else None,
+            )
 
     # ── Final full eval ────────────────────────────────────────────
     total_elapsed = time.perf_counter() - total_start
@@ -1812,7 +1819,13 @@ def run_federated_annealing(
 
 def _write_to_sqlite(state, eval_result, settings, checkpoint_dir, target_layers,
                      ar_metrics=None):
-    """Write final result as an Optuna trial for downstream tool compatibility."""
+    """Write result as an Optuna trial for downstream tool compatibility.
+
+    eval_result can be either:
+      - Full eval dict: {"refusals", "kl_divergence", "kl_headline", "mean_entropy", ...}
+      - Minimal round dict: {"refusals", "kl"} (from per-round scoring)
+    Missing fields are filled with defaults.
+    """
     try:
         import optuna
         from optuna.storages import RDBStorage
@@ -1835,11 +1848,15 @@ def _write_to_sqlite(state, eval_result, settings, checkpoint_dir, target_layers
             load_if_exists=True,
         )
 
+        # Normalize field names: accept both "kl_divergence" and "kl"
+        kl = eval_result.get("kl_divergence", eval_result.get("kl", 0.0))
+        refusals = eval_result.get("refusals", state.best_score[0])
+
         user_attrs = {
-            "refusals": eval_result["refusals"],
-            "kl_divergence": eval_result["kl_divergence"],
-            "kl_headline": eval_result["kl_headline"],
-            "mean_entropy": eval_result["mean_entropy"],
+            "refusals": refusals,
+            "kl_divergence": kl,
+            "kl_headline": eval_result.get("kl_headline", kl),
+            "mean_entropy": eval_result.get("mean_entropy", 0.0),
             "categories": eval_result.get("categories", {}),
             "wave_mode": True,
             "wave_cycle": state.round_num,
@@ -1863,7 +1880,7 @@ def _write_to_sqlite(state, eval_result, settings, checkpoint_dir, target_layers
             user_attrs["ar_positive_fraction"] = ar_metrics.get("positive_fraction", 0)
 
         trial = optuna.trial.create_trial(
-            values=[eval_result["kl_divergence"], float(eval_result["refusals"])],
+            values=[kl, float(refusals)],
             params={},
             distributions={},
             user_attrs=user_attrs,

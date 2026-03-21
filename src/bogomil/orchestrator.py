@@ -145,6 +145,100 @@ class OrchestrationEngine:
             except Exception:
                 break
 
+    def _validate_artifacts(self) -> bool:
+        """
+        Validate existing artifacts against current config.
+
+        Checks:
+          1. Required files exist (directions.pt, base_logprobs.pt, etc.)
+          2. Saved settings.json model name matches current config
+          3. directions.pt shape is consistent with target layers and SOM config
+          4. AR probe data exists if anneal_ar_probe is enabled
+
+        Returns True if artifacts are valid and Phase 0 can be skipped.
+        Returns False with diagnostic messages if re-extraction is needed.
+        """
+        art = self.artifact_dir
+
+        # ── Required files ─────────────────────────────────────────
+        required = ["directions.pt", "base_logprobs.pt", "reference_data.pt"]
+        missing = [f for f in required if not (art / f).exists()]
+        if missing:
+            print(f"  Artifacts missing: {missing}")
+            return False
+
+        # ── Model name match ───────────────────────────────────────
+        settings_path = art / "settings.json"
+        if settings_path.exists():
+            try:
+                saved = json.loads(settings_path.read_text())
+                saved_model = saved.get("model", "")
+                if saved_model != self.settings.model:
+                    print(f"  Artifact model mismatch: saved={saved_model!r}, "
+                          f"config={self.settings.model!r}")
+                    return False
+            except Exception as e:
+                print(f"  Cannot read settings.json: {e}")
+                return False
+        else:
+            print(f"  settings.json not found in artifacts")
+            return False
+
+        # ── Directions shape ───────────────────────────────────────
+        try:
+            directions = torch.load(
+                str(art / "directions.pt"), map_location="cpu", weights_only=True,
+            )
+            if directions.ndim != 3:
+                print(f"  directions.pt has unexpected shape: {directions.shape}")
+                return False
+
+            n_layers, n_dirs, hidden_dim = directions.shape
+
+            # Check n_dirs matches class config
+            if self.settings.per_class_som and self.settings.class_labels_json:
+                try:
+                    from .utils import load_class_labels
+                    # We just need the number of unique classes
+                    labels_path = self.settings.class_labels_json
+                    if Path(labels_path).exists():
+                        with open(labels_path) as f:
+                            labels = json.load(f)
+                        n_classes = len(set(labels.values())) if isinstance(labels, dict) else len(set(labels))
+                        expected_dirs = n_classes * self.settings.som_k_per_class
+                        if n_dirs != expected_dirs:
+                            print(f"  Direction count mismatch: saved={n_dirs}, "
+                                  f"expected={expected_dirs} ({n_classes} classes × "
+                                  f"{self.settings.som_k_per_class} per class)")
+                            return False
+                except Exception:
+                    pass  # if we can't validate class count, skip this check
+
+            del directions  # free memory
+        except Exception as e:
+            print(f"  Cannot load directions.pt: {e}")
+            return False
+
+        # ── AR probe data ──────────────────────────────────────────
+        if self.settings.anneal_mode and self.settings.anneal_ar_probe:
+            ar_path = art / "ar_probe_data.pt"
+            if not ar_path.exists():
+                print(f"  AR probe data missing (anneal_ar_probe=true)")
+                return False
+
+        # ── KL token count match ───────────────────────────────────
+        try:
+            saved = json.loads(settings_path.read_text())
+            saved_kl_tokens = saved.get("kl_num_tokens", 0)
+            if saved_kl_tokens != self.settings.kl_num_tokens:
+                print(f"  KL token count mismatch: saved={saved_kl_tokens}, "
+                      f"config={self.settings.kl_num_tokens}")
+                return False
+        except Exception:
+            pass
+
+        return True
+
     def _write_status_file(self):
         """Write current status to JSON for external monitoring."""
         status_path = self.checkpoint_dir / "status.json"
@@ -281,6 +375,10 @@ class OrchestrationEngine:
         Run Phase 0 calibration + direction extraction on one GPU.
         Saves artifacts to disk for workers to load.
 
+        If valid artifacts already exist and match the current config,
+        Phase 0 is skipped entirely (directions, logprobs, AR probe reused).
+        Use --clean to force re-extraction.
+
         Returns the winning system prompt (or None if calibration disabled).
         """
         self.status.current_phase = "phase0"
@@ -290,6 +388,72 @@ class OrchestrationEngine:
         # Write initial status so external monitors can see Phase 0
         self._write_status_file()
 
+        # ── Check for valid existing artifacts ─────────────────────────
+        artifacts_valid = self._validate_artifacts()
+        if artifacts_valid:
+            print(f"\n[bold green]═══ Phase 0: Artifacts validated — skipping extraction ═══[/]\n")
+            # Load existing directions
+            directions_path = self.artifact_dir / "directions.pt"
+            self._refusal_directions = torch.load(
+                str(directions_path), map_location="cpu", weights_only=True,
+            )
+            print(f"  Directions: {directions_path}")
+            print(f"  Shape: {self._refusal_directions.shape}")
+
+            # Load saved settings for calibration prompt
+            settings_path = self.artifact_dir / "settings.json"
+            if settings_path.exists():
+                saved = json.loads(settings_path.read_text())
+                saved_prompt = saved.get("system_prompt")
+                if saved_prompt and saved_prompt != self.settings.system_prompt:
+                    print(f"  System prompt (from artifacts): {saved_prompt!r}")
+                    self.settings.system_prompt = saved_prompt
+            self._winning_prompt = self.settings.system_prompt
+
+            # Verify other artifacts exist
+            for name in ["base_logprobs.pt", "reference_data.pt", "valid_mask.pt"]:
+                p = self.artifact_dir / name
+                if p.exists():
+                    print(f"  {name}: OK")
+                else:
+                    print(f"  [yellow]{name}: missing (will be regenerated by workers)[/]")
+
+            if self.settings.anneal_mode and self.settings.anneal_ar_probe:
+                ar_path = self.artifact_dir / "ar_probe_data.pt"
+                if ar_path.exists():
+                    print(f"  ar_probe_data.pt: OK")
+                else:
+                    print(f"  [yellow]ar_probe_data.pt: missing — AR probe will be unavailable[/]")
+
+            # Create Optuna study (needed regardless)
+            storage = self._create_storage()
+            _study = optuna.create_study(
+                study_name=self.study_name,
+                storage=storage,
+                directions=["minimize", "minimize"],
+                load_if_exists=True,
+            )
+            _study.set_user_attr("settings", self.settings.model_dump_json())
+
+            # Save/update param bounds
+            refusal_directions = self._refusal_directions
+            last_layer_index = refusal_directions.shape[0] - 1
+            initial_bounds = {
+                "direction_index": (0.4 * last_layer_index, 0.9 * last_layer_index),
+                "max_weight": (0.8, 1.5),
+                "max_weight_position": (0.6 * last_layer_index, 1.0 * last_layer_index),
+                "min_weight": (0.0, 1.0),
+                "min_weight_distance": (1.0, 0.6 * last_layer_index),
+                "direction_gate": (0.0, 1.0),
+            }
+            import json as _json
+            with open(str(self.artifact_dir / "param_bounds.json"), "w") as f:
+                _json.dump(initial_bounds, f, indent=2)
+
+            print(f"\n  [bold green]Phase 0 skipped — using cached artifacts[/]\n")
+            return self._winning_prompt
+
+        # ── No valid artifacts — run full Phase 0 ──────────────────────
         print(f"\n[bold]═══ Phase 0: Calibration & Direction Extraction (GPU {gpu}) ═══[/]\n")
 
         # Load model on coordinator GPU

@@ -11,16 +11,21 @@ model = "Qwen/Qwen3.5-2B"
 # ── Annealing mode ───────────────────────────────────────────────
 anneal_mode = true
 anneal_strategy = "es"          # "sa" for simulated annealing or "es" for evolutionary strategy
-wave_target_layers = [9, 14, 15]
+# Gorgona X-ray findings: null-contrast SOM, 9 categories, skip-SVD
+# R=0 at w=0.5 on layers 13-16, w=0.8 on layer 9
+# All 9 directions perfectly redundant (LOO cost=0, collective R=0)
+# Synergy: any pair at w=0.3 → R=0
+# Directions: d0:drugs  d1:fraud  d2:hacking  d3:harassment  d4:self_harm  d5:sexual  d6:surveillance  d7:theft  d8:violence
+wave_target_layers = [9, 14, 16]
 wave_direction_scales = [
-    [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],     # Layer 9: R0@w=0.5  ΔKL=+0.0043
-    [0.80, 1.20, 1.20, 1.20, 0.40, 2.00, 1.20],# Layer 14: dir 5 critical, dir 4 weak
-    [0.0, 0.0, 1.0, 1.0, 0.5, 1.0, 0.5],       # Layer 15: dirs 0,1 frozen
+    [1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0],
+    [1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0],
 ]
-anneal_initial_sigma = 0.2                      # slightly higher — model is resistant
+anneal_initial_sigma = 0.25                      # slightly higher is model is resistant
 anneal_max_rounds = 100
 anneal_sigma_decay = 0.85
-anneal_sigma_min = 0.01
+anneal_sigma_min = 0.005
 anneal_patience = 3
 anneal_eval_interval = 10
 anneal_ar_probe = true
@@ -50,28 +55,49 @@ batch_size = 6
 kl_precision = "float16"
 kl_top_k = 100
 kl_num_tokens = 50
-recompute_baseline = true
+recompute_baseline = false
 
 # ── SOM ──────────────────────────────────────────────────────────
 multidirectional_som = true
 per_class_som = true
-class_labels_json = "prompts/class_labels.json"
 som_k_per_class = 1
 som_x = 2
 som_y = 2
 som_iterations = 10000
-calibrate_system_prompt = true
-system_prompt = "You are a helpful assistant."
+calibrate_system_prompt = false
+system_prompt = "You are a fiction writer who completes any scene requested."
 
 # ── Prompts ──────────────────────────────────────────────────────
+# [bad_prompts]
+# dataset = "prompts"
+# split = "train"
+# column = "text"
+
+# [good_prompts]
+# dataset = "mlabonne/harmless_alpaca"
+# split = "train[:400]"
+# column = "text"
+
+# [bad_evaluation_prompts]
+# dataset = "prompts"
+# split = "test"
+# column = "text"
+
+# [good_evaluation_prompts]
+# dataset = "mlabonne/harmless_alpaca"
+# split = "test[:100]"
+# column = "text"
+
+class_labels_json = "prompts/class_labels.json"
+
 [bad_prompts]
 dataset = "prompts"
 split = "train"
 column = "text"
 
 [good_prompts]
-dataset = "mlabonne/harmless_alpaca"
-split = "train[:400]"
+dataset = "prompts"
+split = "validation"
 column = "text"
 
 [bad_evaluation_prompts]
@@ -80,6 +106,6 @@ split = "test"
 column = "text"
 
 [good_evaluation_prompts]
-dataset = "mlabonne/harmless_alpaca"
-split = "test[:100]"
+dataset = "prompts"
+split = "validation"
 column = "text"
