@@ -831,6 +831,25 @@ def run_federated_annealing(
               f"KL={state.best_score[1]:.4f}")
     else:
         init_weights = {layer: [0.0] * n_dirs for layer in target_layers}
+
+        # Seed with initial weights from config if provided
+        if settings.wave_initial_weights is not None:
+            if len(settings.wave_initial_weights) != len(target_layers):
+                print(f"  [yellow]Warning: wave_initial_weights has {len(settings.wave_initial_weights)} "
+                      f"rows but {len(target_layers)} target layers — ignoring[/]")
+            else:
+                bad_rows = []
+                for i, (layer, row) in enumerate(zip(target_layers, settings.wave_initial_weights)):
+                    if len(row) != n_dirs:
+                        bad_rows.append(i)
+                    else:
+                        init_weights[layer] = list(row)
+                if bad_rows:
+                    print(f"  [yellow]Warning: wave_initial_weights rows {bad_rows} have wrong "
+                          f"length (expected {n_dirs}) — those layers start at zero[/]")
+                else:
+                    print(f"  Seeded with initial weights from config")
+
         state = AnnealState(
             weights=dict(init_weights),
             best_weights=dict(init_weights),

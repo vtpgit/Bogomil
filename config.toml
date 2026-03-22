@@ -18,15 +18,20 @@ anneal_strategy = "es"          # "sa" for simulated annealing or "es" for evolu
 # Directions: d0:drugs  d1:fraud  d2:hacking  d3:harassment  d4:self_harm  d5:sexual  d6:surveillance  d7:theft  d8:violence
 wave_target_layers = [9, 14, 16]
 wave_direction_scales = [
-    [1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0],
-    [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0],
-    [1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0],
+    [1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0],   # L9:  dir 2,4 frozen
+    [0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0],   # L14: dir 0,3,6 frozen
+    [1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0],   # L16: dir 1,3,4 frozen
 ]
-anneal_initial_sigma = 0.25                      # slightly higher is model is resistant
-anneal_max_rounds = 100
+wave_initial_weights = [
+    [0.968, 0.358, 0.000, 0.338, 0.000, 0.811, 0.234],
+    [0.000, 0.453, 0.278, 0.000, 0.454, 0.651, 0.004],
+    [0.314, 0.000, 0.164, 0.000, 0.000, 0.282, 0.139],
+]
+anneal_initial_sigma = 0.1                      # slightly higher is model is resistant
+anneal_max_rounds = 30
 anneal_sigma_decay = 0.85
 anneal_sigma_min = 0.005
-anneal_patience = 3
+anneal_patience = 2
 anneal_eval_interval = 10
 anneal_ar_probe = true
 anneal_ar_probe_tokens = 512
@@ -40,6 +45,7 @@ anneal_es_prompts_per_candidate = 24 # prompts per population candidate
 anneal_es_elite_count = 1       # unmutated best copies
 anneal_es_crossover_rate = 0.2  # per-layer blend probability
 anneal_es_selection_ratio = 0.5 # keep top 50%
+anneal_r_threshold = 2   # accept R≤2, optimize for KL/quality
 
 # ── Probe settings ───────────────────────────────────────────────
 wave_probe_size = 16
