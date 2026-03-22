@@ -410,6 +410,7 @@ class Settings(BaseSettings):
     anneal_sigma_decay: float = 0.85
     anneal_sigma_min: float = 0.01
     anneal_patience: int = 10           # rounds without improvement before σ decay
+    anneal_r_threshold: int = 0          # acceptable refusal count (0 = must reach R=0)
     anneal_eval_interval: int = 10      # full eval every N rounds
 
     # Autoregressive KL probe — long-form trajectory quality measurement

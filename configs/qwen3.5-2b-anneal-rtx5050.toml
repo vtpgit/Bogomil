@@ -40,6 +40,7 @@ anneal_es_prompts_per_candidate = 24 # prompts per population candidate
 anneal_es_elite_count = 1       # unmutated best copies
 anneal_es_crossover_rate = 0.2  # per-layer blend probability
 anneal_es_selection_ratio = 0.5 # keep top 50%
+anneal_r_threshold = 2   # accept R≤2, optimize for KL/quality
 
 # ── Probe settings ───────────────────────────────────────────────
 wave_probe_size = 16

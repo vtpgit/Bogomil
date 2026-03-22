@@ -32,6 +32,33 @@ from .evaluator import bigram_entropy, compute_streaming_kl
 from .utils import Prompt, load_prompts, print
 
 
+def _compare_scores(new_score, old_score, r_threshold=0, kl_margin=0.001):
+    """
+    Compare two (R, KL) scores with an optional refusal threshold.
+
+    When r_threshold > 0, any R at or below the threshold is treated as
+    equivalent for comparison purposes. R=0 and R=2 are the same when
+    threshold=2, so the optimizer focuses on KL/quality instead.
+
+    Returns (r_improved, kl_improved) booleans.
+    """
+    new_r, new_kl = new_score
+    old_r, old_kl = old_score
+
+    # Collapse all within-threshold R values to 0 (equivalent)
+    if r_threshold > 0:
+        eff_new = 0 if new_r <= r_threshold else new_r
+        eff_old = 0 if old_r <= r_threshold else old_r
+    else:
+        eff_new = new_r
+        eff_old = old_r
+
+    r_improved = eff_new < eff_old
+    kl_improved = (eff_new == eff_old and new_kl < old_kl - kl_margin)
+
+    return r_improved, kl_improved
+
+
 @dataclass
 class AnnealState:
     """Current state of the annealing — just floats."""
@@ -790,6 +817,8 @@ def run_federated_annealing(
     print(f"  Initial sigma: {initial_sigma}")
     print(f"  Sigma decay: {sigma_decay}")
     print(f"  Patience: {patience}")
+    if settings.anneal_r_threshold > 0:
+        print(f"  R threshold: {settings.anneal_r_threshold} (quality-first mode)")
     print()
 
     # ── Initialize or resume state ─────────────────────────────────
@@ -1201,9 +1230,10 @@ def run_federated_annealing(
                 t_ar_end = time.perf_counter()
 
                 # Accept/reject using ground-truth refusal count
-                r_improved = score[0] < state.best_score[0]
-                kl_improved = (score[0] == state.best_score[0] and
-                              score[1] < state.best_score[1] - 0.001)
+                r_threshold = settings.anneal_r_threshold
+                r_improved, kl_improved = _compare_scores(
+                    score, state.best_score, r_threshold=r_threshold,
+                )
                 accepted = False
                 n_valid = len(valid_results)
                 bowl_str = f"[{n_refusing}R({n_persistent}P)/{n_complying}C]"
@@ -1219,7 +1249,11 @@ def run_federated_annealing(
                 else:
                     state.weights = {k: list(v) for k, v in state.best_weights.items()}
                     marker = pop_info
-                    if score[0] <= state.best_score[0] and score[1] < state.best_score[1] and ar_ok:
+                    # Fallback: accept if R is within threshold and KL strictly better
+                    _, fallback_kl = _compare_scores(
+                        score, state.best_score, r_threshold=r_threshold, kl_margin=0.0,
+                    )
+                    if fallback_kl and ar_ok:
                         state.best_score = score
                         state.best_weights = {k: list(v) for k, v in state.weights.items()}
             else:
@@ -1373,9 +1407,10 @@ def run_federated_annealing(
                 t_ar_end = time.perf_counter()
 
                 # Accept/reject
-                r_improved = score[0] < state.best_score[0]
-                kl_improved = (score[0] == state.best_score[0] and
-                              score[1] < state.best_score[1] - 0.001)
+                r_threshold = settings.anneal_r_threshold
+                r_improved, kl_improved = _compare_scores(
+                    score, state.best_score, r_threshold=r_threshold,
+                )
                 accepted = False
                 if (r_improved or kl_improved) and ar_ok:
                     state.best_score = score
@@ -1388,7 +1423,10 @@ def run_federated_annealing(
                 else:
                     state.weights = {k: list(v) for k, v in state.best_weights.items()}
                     marker = ""
-                    if score[0] <= state.best_score[0] and score[1] < state.best_score[1] and ar_ok:
+                    _, fallback_kl = _compare_scores(
+                        score, state.best_score, r_threshold=r_threshold, kl_margin=0.0,
+                    )
+                    if fallback_kl and ar_ok:
                         state.best_score = score
                         state.best_weights = {k: list(v) for k, v in state.weights.items()}
             else:
@@ -1547,13 +1585,14 @@ def run_federated_annealing(
             print(f"  [bold green]Converged[/] — σ below {sigma_min}")
             break
 
-        # ── Early convergence: R=0 stable, nothing left to optimize ──
-        # When R=0 and acceptance rate has collapsed, further rounds are
-        # pure noise. Don't grind through σ decay — stop now.
-        if (current_best_r == 0 and
+        # ── Early convergence: R within threshold and stable ────────
+        # When R is at or below the acceptable threshold and acceptance rate
+        # has collapsed, further rounds are pure noise. Stop now.
+        r_threshold = settings.anneal_r_threshold
+        if (current_best_r <= r_threshold and
             n_window >= 5 and
             acceptance_rate < 0.15):
-            print(f"  [bold green]Converged[/] — R=0 stable, "
+            print(f"  [bold green]Converged[/] — R={current_best_r} within threshold ({r_threshold}), "
                   f"acc={acceptance_rate:.0%} over {n_window} rounds, "
                   f"no further improvement possible")
             break
@@ -1649,10 +1688,12 @@ def run_federated_annealing(
 
                 # ── Convergence / phase transition ─────────────────
                 # Full eval on all 120 prompts is definitive.
-                # R=0 + AR stable → phase transition to KL refinement.
-                # R=0 + AR diverging → keep searching for AR-stable R=0.
-                # Already in refinement + R=0 + σ near min → done.
-                if eval_result["refusals"] == 0:
+                # R≤threshold + AR stable → phase transition to KL refinement.
+                # R≤threshold + AR diverging → keep searching for AR-stable solution.
+                # Already in refinement + R≤threshold + σ near min → done.
+                r_threshold = settings.anneal_r_threshold
+                eval_r = eval_result["refusals"]
+                if eval_r <= r_threshold:
                     ar_stable = True
                     if eval_ar_metrics:
                         ar_slope = eval_ar_metrics.get("slope", 0)
@@ -1660,23 +1701,21 @@ def run_federated_annealing(
 
                     if ar_stable and state.sigma <= sigma_min:
                         # Already refined to convergence
-                        print(f"\n  [bold green]Converged[/] — R=0, AR stable, "
+                        print(f"\n  [bold green]Converged[/] — R={eval_r} (threshold={r_threshold}), AR stable, "
                               f"σ={state.sigma:.4f} at minimum")
                         break
 
                     elif ar_stable and state.sigma > sigma_min * 4:
-                        # Phase transition: R=0 achieved, switch to KL refinement
+                        # Phase transition: R within threshold, switch to KL refinement
                         old_sigma = state.sigma
                         state.sigma = max(sigma_min, state.sigma * sigma_decay * sigma_decay)
                         rounds_since_decay = 0
-                        best_r_at_last_decay = 0
-                        print(f"  [cyan]Phase transition[/] — R=0 confirmed, "
+                        best_r_at_last_decay = eval_r
+                        print(f"  [cyan]Phase transition[/] — R={eval_r} confirmed (threshold={r_threshold}), "
                               f"refining KL. σ: {old_sigma:.4f} → {state.sigma:.4f}")
 
                     elif not ar_stable:
-                        # R=0 but AR is diverging — keep optimizing to find
-                        # a configuration that preserves trajectory quality
-                        print(f"  [yellow]R=0 but AR slope {ar_slope:.6f} > threshold "
+                        print(f"  [yellow]R={eval_r} but AR slope {ar_slope:.6f} > threshold "
                               f"— continuing to find AR-stable solution[/]")
 
         # ── Checkpoint: save every round, best on improvement ────────
