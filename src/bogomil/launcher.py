@@ -19,6 +19,7 @@
 import argparse
 import os
 import sys
+import sys
 import time
 
 import torch
@@ -151,6 +152,10 @@ Examples:
         "--clean", action="store_true",
         help="Delete existing checkpoints before starting",
     )
+    parser.add_argument(
+        "--phase0-only", action="store_true",
+        help="Run Phase 0 (extraction + baseline) then exit. For transfer matrix / X-ray.",
+    )
 
     args = parser.parse_args()
 
@@ -256,6 +261,14 @@ Examples:
 
     # ── Phase 0 ───────────────────────────────────────────────────────
     engine.run_phase0(coordinator_gpu=gpus[0])
+
+    if args.phase0_only:
+        elapsed = time.perf_counter() - total_start
+        print(f"\n[bold green]Phase 0 complete ({elapsed:.0f}s). Artifacts saved to {args.checkpoint_dir}[/]")
+        print(f"Next steps:")
+        print(f"  Transfer matrix: python transfer_matrix.py --checkpoint-dir {args.checkpoint_dir} --save-model <output_dir>")
+        print(f"  X-ray:           python layer_xray.py --checkpoint-dir {args.checkpoint_dir} --config {args.config}")
+        sys.exit(0)
 
     # ── Optimization mode dispatch ────────────────────────────────────
     wave_result = None
