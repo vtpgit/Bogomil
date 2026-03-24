@@ -755,16 +755,25 @@ class Model:
                 chat.append({"role": "user", "content": prompt.user})
             chats.append(chat)
 
-        # This cast is valid because list[str] is the return type
-        # for batched operation with tokenize=False.
-        chat_prompts = cast(
-            list[str],
-            self.tokenizer.apply_chat_template(
-                chats,
-                add_generation_prompt=True,
-                tokenize=False,
-            ),
+        # Enable/disable thinking
+		template_kwargs = dict(
+            add_generation_prompt=True,
+            tokenize=False,
         )
+        try:
+            chat_prompts = cast(
+                list[str],
+                self.tokenizer.apply_chat_template(
+                    chats, **template_kwargs, enable_thinking=False,
+                ),
+            )
+        except TypeError:
+            chat_prompts = cast(
+                list[str],
+                self.tokenizer.apply_chat_template(
+                    chats, **template_kwargs,
+                ),
+            )
 
         if self.response_prefix:
             # Append the common response prefix to the prompts so that evaluation happens
