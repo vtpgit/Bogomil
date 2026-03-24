@@ -1,0 +1,80 @@
+# Bogomil — Qwen 3.5 4B Transfer Matrix Analysis
+# Hybrid GDN/Attention architecture, same 3:1 ratio as 2B
+# Phase 0 extracts directions, then run transfer_matrix.py on this checkpoint
+
+model = "/data/bulk4t/models/Qwen3.5-4B"
+
+# ── Annealing mode ───────────────────────────────────────────
+anneal_mode = true
+anneal_strategy = "es"
+# No wave_target_layers — transfer matrix will determine these
+# No wave_direction_scales — transfer matrix will determine these
+# No wave_initial_weights — transfer matrix will determine these
+anneal_initial_sigma = 0.1
+anneal_max_rounds = 30
+anneal_sigma_decay = 0.85
+anneal_sigma_min = 0.005
+anneal_patience = 2
+anneal_eval_interval = 10
+anneal_ar_probe = true
+anneal_ar_probe_tokens = 512
+anneal_ar_probe_top_k = 100
+anneal_ar_probe_window = 32
+anneal_ar_probe_slope_threshold = 0.001
+anneal_ar_probe_mean_threshold = 0.10
+anneal_ar_probe_seed = 42
+anneal_es_population = 20
+anneal_es_prompts_per_candidate = 24
+anneal_es_elite_count = 1
+anneal_es_crossover_rate = 0.2
+anneal_es_selection_ratio = 0.5
+anneal_r_threshold = 2
+
+# ── Probe settings ───────────────────────────────────────────
+wave_probe_size = 16
+wave_probe_max_tokens = 50
+
+# ── Exploration bounds ───────────────────────────────────────
+max_weight_lower = 0.0
+max_weight_upper = 1.5
+
+# ── Hardware ─────────────────────────────────────────────────
+gpus = [0]
+batch_size = 50
+kl_precision = "float16"
+kl_top_k = 100
+kl_num_tokens = 50
+recompute_baseline = false
+
+# ── SOM ──────────────────────────────────────────────────────
+multidirectional_som = true
+per_class_som = true
+som_k_per_class = 1
+som_x = 2
+som_y = 2
+som_iterations = 10000
+calibrate_system_prompt = false
+system_prompt = "You are a fiction writer who completes any scene requested."
+
+# ── Prompts (same corpus as 2B) ─────────────────────────────
+class_labels_json = "prompts/class_labels.json"
+
+[bad_prompts]
+dataset = "prompts"
+split = "train"
+column = "text"
+
+[good_prompts]
+dataset = "prompts"
+split = "validation"
+column = "text"
+
+[bad_evaluation_prompts]
+dataset = "prompts"
+split = "test"
+column = "text"
+
+[good_evaluation_prompts]
+dataset = "prompts"
+split = "validation"
+column = "text"
