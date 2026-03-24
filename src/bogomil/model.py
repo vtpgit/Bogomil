@@ -756,7 +756,7 @@ class Model:
             chats.append(chat)
 
         # Enable/disable thinking
-		template_kwargs = dict(
+        template_kwargs = dict(
             add_generation_prompt=True,
             tokenize=False,
         )
