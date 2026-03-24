@@ -409,8 +409,8 @@ def main():
         sys.exit(1)
 
     probe_w = args.probe_weights
-    primary_w = 0.5
     etas = np.zeros(n_layers)
+    eta_weights = np.zeros(n_layers)  # track which weight was used for each η
     layer_data = {}        # {layer: {w: R}} — full sweep data
     kl_data = {}           # {layer: {kl, delta_kl, kappa_emp, kappa_theory}} — Phase 1b
     synergy_data = {}      # {pair_key: {predicted, measured, synergy_factor}} — Phase 1c
@@ -426,14 +426,28 @@ def main():
         )
         elapsed = time.perf_counter() - t_layer
 
-        r_at_primary = measurements.get(primary_w, measurements.get(0.3, r_baseline))
-        eta = estimate_eta(r_at_primary, r_baseline, primary_w)
+        # Adaptive η estimation: use the lowest non-zero weight where R < baseline.
+        # This handles models that need w>0.5 to show any refusal suppression.
+        # Prefer lower weights for η estimation (less nonlinear distortion).
+        eta = 0.0
+        best_w = 0.0
+        for w in sorted(measurements.keys()):
+            if w == 0.0:
+                continue
+            r_at_w = measurements[w]
+            if r_at_w < r_baseline:
+                eta = estimate_eta(r_at_w, r_baseline, w)
+                best_w = w
+                break  # use lowest weight with signal
+
         etas[layer_idx] = eta
+        eta_weights[layer_idx] = best_w
         layer_data[layer_idx] = measurements
 
+        w_tag = f"@w={best_w}" if best_w > 0 else ""
         r_str = "  ".join(f"w={w}:R={measurements[w]:2d}" for w in sorted(measurements.keys()))
         eta_bar = "█" * int(min(eta * 50, 70)) if eta > 0.01 else ""
-        print(f"  Layer {layer_idx:2d}: η={eta:.4f}  {r_str}  ({elapsed:.0f}s)  {eta_bar}")
+        print(f"  Layer {layer_idx:2d}: η={eta:.4f}{w_tag}  {r_str}  ({elapsed:.0f}s)  {eta_bar}")
 
     t_phase1 = time.perf_counter() - t0
     print(f"\n  Phase 1 complete: {t_phase1:.0f}s "
@@ -460,11 +474,10 @@ def main():
     kl_layers = top_layers[:top_k]
 
     print(f"\n{'═' * 65}")
-    print(f"Phase 1b: Empirical Crosstalk (κ) — top {top_k} layers at w=0.5")
+    print(f"Phase 1b: Empirical Crosstalk (κ) — top {top_k} layers at adaptive weights")
     print(f"{'═' * 65}\n")
 
     kappas = np.zeros(n_layers)
-    kl_probe_w = 0.5
     num_tokens = settings.kl_num_tokens
 
     model.reset_model()
@@ -474,10 +487,17 @@ def main():
     kl_baseline = float(kl_baseline)
     print(f"  Baseline KL: {kl_baseline:.6f}")
 
-    print(f"\n  Layer    KL(w=0.5)     ΔKL       κ_emp     κ_theory    Overest.")
-    print(f"  ─────  ──────────  ──────────  ──────────  ──────────  ────────")
+    print(f"\n  Layer  w_probe   KL          ΔKL       κ_emp     κ_theory    Overest.")
+    print(f"  ─────  ──────  ──────────  ──────────  ──────────  ──────────  ────────")
 
     for layer_idx in kl_layers:
+        # Use the same weight that η was estimated at for this layer
+        kl_probe_w = eta_weights[layer_idx]
+        if kl_probe_w < 0.01:
+            # No signal at any weight — skip KL measurement
+            print(f"  {layer_idx:5d}  (skip)  — no signal at any probe weight")
+            continue
+
         t_kl = time.perf_counter()
         kl_measured = measure_layer_KL(
             model, directions, layer_idx, n_dirs, kl_probe_w,
@@ -490,7 +510,7 @@ def main():
         kappas[layer_idx] = kappa_emp
         elapsed = time.perf_counter() - t_kl
 
-        print(f"  {layer_idx:5d}  {kl_measured:10.6f}  {delta_kl:10.6f}  "
+        print(f"  {layer_idx:5d}  {kl_probe_w:6.2f}  {kl_measured:10.6f}  {delta_kl:10.6f}  "
               f"{kappa_emp:10.6f}  {kappa_theory:10.6f}  {ratio:6.1f}×  ({elapsed:.0f}s)")
 
         kl_data[layer_idx] = {
@@ -523,7 +543,13 @@ def main():
     print(f"{'═' * 65}\n")
 
     synergy_factor = 1.0
-    pair_w = 0.3
+    # Adaptive pair weight: use half the average estimation weight of top 2 layers
+    # This tests whether two layers cooperate at moderate individual weights
+    if len(top_layers) >= 2:
+        avg_eta_w = (eta_weights[top_layers[0]] + eta_weights[top_layers[1]]) / 2
+        pair_w = max(0.3, round(avg_eta_w * 0.75, 1))  # 75% of average, min 0.3
+    else:
+        pair_w = 0.5
 
     if len(top_layers) >= 2:
         l1, l2 = top_layers[0], top_layers[1]
@@ -599,30 +625,52 @@ def main():
     print("Phase 2: Beer-Lambert Predictions")
     print(f"{'═' * 65}\n")
 
-    print("  Single-layer predictions (w=0.5):")
-    print("  Layer     η    Predicted R  Measured R  Match")
-    print("  ─────  ──────  ──────────  ──────────  ─────")
+    print("  Single-layer predictions (at η estimation weight + next weight):")
+    print("  Layer     η    w_est  Pred R  Meas R  Match  w_next  Pred R  Meas R  Match")
+    print("  ─────  ──────  ─────  ──────  ──────  ─────  ──────  ──────  ──────  ─────")
     n_match = 0
     n_total_pred = 0
     for li in top_layers:
+        w_est = eta_weights[li]
+        if w_est < 0.01:
+            continue
+
+        # Predict at estimation weight (circular but confirms math)
         w_vec = np.zeros(n_layers)
-        w_vec[li] = 0.5
+        w_vec[li] = w_est
         trans = beer_lambert_transmission(etas, w_vec)
         pred_r = predict_refusals(trans, r_baseline)
-        actual_r = layer_data.get(li, {}).get(0.5, -1)
-        match = "✓" if abs(pred_r - actual_r) <= 1 else "✗"
-        if abs(pred_r - actual_r) <= 1:
-            n_match += 1
-        n_total_pred += 1
-        print(f"  {li:5d}  {etas[li]:6.4f}  {pred_r:10d}  {actual_r:10d}  {match}")
+        actual_r = layer_data.get(li, {}).get(w_est, -1)
+        match1 = "✓" if abs(pred_r - actual_r) <= 1 else "✗"
+
+        # Predict at next higher weight (true validation)
+        sorted_w = sorted(w for w in layer_data.get(li, {}).keys() if w > w_est)
+        if sorted_w:
+            w_next = sorted_w[0]
+            w_vec2 = np.zeros(n_layers)
+            w_vec2[li] = w_next
+            trans2 = beer_lambert_transmission(etas, w_vec2)
+            pred_r2 = predict_refusals(trans2, r_baseline)
+            actual_r2 = layer_data.get(li, {}).get(w_next, -1)
+            match2 = "✓" if abs(pred_r2 - actual_r2) <= 1 else "✗"
+            if abs(pred_r2 - actual_r2) <= 1:
+                n_match += 1
+            n_total_pred += 1
+            print(f"  {li:5d}  {etas[li]:6.4f}  {w_est:5.2f}  {pred_r:6d}  {actual_r:6d}  {match1}"
+                  f"    {w_next:5.2f}  {pred_r2:6d}  {actual_r2:6d}  {match2}")
+        else:
+            print(f"  {li:5d}  {etas[li]:6.4f}  {w_est:5.2f}  {pred_r:6d}  {actual_r:6d}  {match1}"
+                  f"    (no higher weight)")
+
         prediction_data[li] = {
             "eta": float(etas[li]),
+            "w_estimation": float(w_est),
             "predicted_r": pred_r,
             "measured_r": actual_r,
             "transmission": float(trans),
             "match": abs(pred_r - actual_r) <= 1,
         }
-    print(f"\n  Accuracy: {n_match}/{n_total_pred} within ±1")
+    print(f"\n  Validation accuracy (next weight): {n_match}/{n_total_pred} within ±1")
 
     # Pair predictions
     print(f"\n  Pair predictions (w={pair_w}, synergy={synergy_factor:.3f}):")
