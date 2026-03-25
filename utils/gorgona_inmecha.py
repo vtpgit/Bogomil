@@ -26,7 +26,7 @@ Usage:
     python transfer_matrix_standalone.py --model <path> --probes probes.json --validate --save-model <out>
 
 V. Petrov, INMECHA INC, March 2026
-Paper: "Deterministic Transfer Matrix Analysis of Refusal Propagation in Hybrid Language Models"
+Paper: "Transfer Matrix Analysis of Refusal Propagation in Hybrid Language Models"
 """
 
 import argparse
@@ -527,19 +527,87 @@ class ModelWrapper:
 
 
 # ═══════════════════════════════════════════════════════════════
-# Direction Extraction (Phase 0)
+# Direction Extraction (Phase 0) — with SOM clustering
 # ═══════════════════════════════════════════════════════════════
+
+MIN_PROMPTS_SOM = 10      # Use SOM if class has >= this many prompts
+MIN_PROMPTS_WARN = 5      # Warn below this threshold
+
+
+def som_direction(diff_vectors, grid_x=2, grid_y=2, iterations=10000, seed=42):
+    """
+    Self-Organizing Map to find the dominant refusal direction from
+    per-prompt difference vectors. Selects the densest cluster centroid,
+    which is robust to outlier prompts that would distort a naive mean.
+
+    Args:
+        diff_vectors: (n_prompts, hidden_dim) tensor of (bad_i - mean_good)
+        grid_x, grid_y: SOM grid dimensions
+        iterations: training iterations
+        seed: random seed for reproducibility
+
+    Returns:
+        direction: (hidden_dim,) normalized direction vector
+    """
+    rng = np.random.RandomState(seed)
+    n, dim = diff_vectors.shape
+    n_nodes = grid_x * grid_y
+
+    # Initialize grid weights from random data samples
+    indices = rng.choice(n, size=min(n_nodes, n), replace=False)
+    weights = diff_vectors[indices].numpy().copy()
+    # Pad if fewer samples than grid nodes
+    while len(weights) < n_nodes:
+        weights = np.vstack([weights, weights[0] + rng.randn(dim) * 0.01])
+
+    data = diff_vectors.numpy()
+
+    for t in range(iterations):
+        lr = 0.5 * (1.0 - t / iterations)
+        radius = max(0.5, (max(grid_x, grid_y) / 2) * (1.0 - t / iterations))
+
+        # Pick random sample
+        idx = rng.randint(n)
+        sample = data[idx]
+
+        # Find BMU
+        dists = np.sum((weights - sample) ** 2, axis=1)
+        bmu = np.argmin(dists)
+        bmu_x, bmu_y = bmu // grid_y, bmu % grid_y
+
+        # Update neighborhood
+        for i in range(n_nodes):
+            ix, iy = i // grid_y, i % grid_y
+            dist_sq = (ix - bmu_x) ** 2 + (iy - bmu_y) ** 2
+            if dist_sq <= radius ** 2:
+                influence = np.exp(-dist_sq / (2 * max(radius ** 2, 1e-8)))
+                weights[i] += lr * influence * (sample - weights[i])
+
+    # Select BMU with most hits (densest cluster)
+    hits = np.zeros(n_nodes)
+    for i in range(n):
+        dists = np.sum((weights - data[i]) ** 2, axis=1)
+        hits[np.argmin(dists)] += 1
+
+    best = weights[np.argmax(hits)]
+    norm = np.linalg.norm(best)
+    if norm > 1e-8:
+        best = best / norm
+    return torch.from_numpy(best).float()
+
 
 def extract_directions(model, bad_prompts, good_prompts, class_labels=None):
     """
-    Extract per-class refusal directions via difference-of-means.
+    Extract per-class refusal directions.
+
+    Uses SOM clustering when class has >= MIN_PROMPTS_SOM prompts (robust
+    centroid selection). Falls back to difference-of-means for smaller classes.
 
     Args:
         model: ModelWrapper instance
         bad_prompts: list of {"text": ..., "category": ...} dicts
         good_prompts: list of {"text": ...} dicts
-        class_labels: optional dict mapping category names to class indices.
-            If None, categories are auto-discovered from bad_prompts.
+        class_labels: optional dict mapping category names to class indices
 
     Returns:
         directions: (n_layers, n_classes, hidden_dim) tensor
@@ -562,9 +630,15 @@ def extract_directions(model, bad_prompts, good_prompts, class_labels=None):
         if cat in class_prompts:
             class_prompts[cat].append(p["text"])
 
+    # Warn about small classes
+    for cat, prompts in class_prompts.items():
+        if len(prompts) < MIN_PROMPTS_WARN:
+            print(f"    WARNING: class '{cat}' has only {len(prompts)} prompts "
+                  f"(minimum {MIN_PROMPTS_WARN} recommended, {MIN_PROMPTS_SOM} for SOM)")
+
     # Get residuals for good prompts
-    print(f"    Extracting residuals for {len(good_prompts)} good prompts...")
     good_texts = [p["text"] if isinstance(p, dict) else p for p in good_prompts]
+    print(f"    Extracting residuals for {len(good_texts)} good prompts...")
     good_residuals = model.get_residuals(good_texts)  # (n_good, n_layers, hidden)
     mean_good = good_residuals.mean(dim=0)  # (n_layers, hidden)
 
@@ -572,20 +646,35 @@ def extract_directions(model, bad_prompts, good_prompts, class_labels=None):
     hidden_dim = mean_good.shape[1]
     directions = torch.zeros(n_layers, n_classes, hidden_dim)
 
-    # Per-class difference-of-means
+    # Per-class direction extraction
     for cat, prompts in class_prompts.items():
         if not prompts:
             continue
         idx = class_labels[cat]
-        print(f"    Class '{cat}': {len(prompts)} prompts...")
+        n_prompts = len(prompts)
+        use_som = n_prompts >= MIN_PROMPTS_SOM
+        method = "SOM" if use_som else "mean"
+        print(f"    Class '{cat}': {n_prompts} prompts → {method}")
+
         bad_residuals = model.get_residuals(prompts)  # (n_bad, n_layers, hidden)
-        mean_bad = bad_residuals.mean(dim=0)  # (n_layers, hidden)
-        diff = mean_bad - mean_good  # (n_layers, hidden)
-        # Normalize per layer
-        norms = torch.norm(diff, dim=-1, keepdim=True).clamp(min=1e-8)
-        directions[:, idx, :] = diff / norms
+
+        if use_som:
+            # SOM: per-prompt differences, then SOM per layer
+            per_prompt_diffs = bad_residuals - mean_good.unsqueeze(0)  # (n_bad, n_layers, hidden)
+            for layer in range(n_layers):
+                layer_diffs = per_prompt_diffs[:, layer, :]  # (n_bad, hidden)
+                directions[layer, idx, :] = som_direction(layer_diffs)
+        else:
+            # Fallback: simple difference-of-means
+            mean_bad = bad_residuals.mean(dim=0)  # (n_layers, hidden)
+            diff = mean_bad - mean_good
+            norms = torch.norm(diff, dim=-1, keepdim=True).clamp(min=1e-8)
+            directions[:, idx, :] = diff / norms
 
     print(f"    Directions shape: {directions.shape}")
+    n_som = sum(1 for prompts in class_prompts.values() if len(prompts) >= MIN_PROMPTS_SOM)
+    n_mean = n_classes - n_som
+    print(f"    Method: {n_som} classes via SOM, {n_mean} via difference-of-means")
     return directions, class_names
 
 
@@ -785,6 +874,9 @@ def main():
                         help="Save abliterated model to directory")
     parser.add_argument("--output-dir", type=str, default="tm_results",
                         help="Output directory for results and logs")
+    parser.add_argument("--artifacts-dir", type=str, default=None,
+                        help="Load pre-computed directions.pt from Bogomil checkpoint "
+                             "(skips Phase 0 extraction, uses higher-quality SOM directions)")
     args = parser.parse_args()
 
     out_dir = Path(args.output_dir)
@@ -843,15 +935,47 @@ def main():
     print("Phase 0: Direction Extraction")
     print(f"{'═' * 65}")
 
-    directions, class_names = extract_directions(model, bad_prompts, good_prompts)
+    if args.artifacts_dir:
+        # Load pre-computed directions from Bogomil checkpoint
+        art_path = Path(args.artifacts_dir)
+        dir_path = art_path / "directions.pt"
+        if not dir_path.exists():
+            # Try artifacts subdirectory
+            dir_path = art_path / "artifacts" / "directions.pt"
+        if not dir_path.exists():
+            print(f"  ERROR: No directions.pt found in {args.artifacts_dir}")
+            sys.exit(1)
+        print(f"  Loading pre-computed directions from {dir_path}")
+        directions = torch.load(str(dir_path), map_location="cpu", weights_only=True)
+        n_dirs = directions.shape[1]
+        # Infer class names from class_labels.json if available
+        cl_path = art_path / "class_labels.json"
+        if not cl_path.exists():
+            cl_path = art_path / "artifacts" / "class_labels.json"
+        if cl_path.exists():
+            class_names = list(json.loads(cl_path.read_text()).keys())
+        else:
+            class_names = [f"class_{i}" for i in range(n_dirs)]
+        print(f"  Directions: {directions.shape} ({n_dirs} classes: {', '.join(class_names)})")
+        print(f"  Source: Bogomil Phase 0 (SOM clustering on full corpus)")
+    else:
+        # Extract directions from prompts
+        n_total_bad = len(bad_prompts)
+        if n_total_bad < 50:
+            print(f"  WARNING: Only {n_total_bad} bad prompts. Results may be unreliable.")
+            print(f"  Recommendation: use --probes with 100+ bad prompts, or")
+            print(f"  use --artifacts-dir to load Bogomil's Phase 0 directions.")
+        directions, class_names = extract_directions(model, bad_prompts, good_prompts)
+
     n_layers_dir = directions.shape[0]  # includes embedding layer
     n_dirs = directions.shape[1]
     directions = directions.to(model.device)
 
     # ── Generate KL baseline ───────────────────────────────────
     good_texts = [p["text"] if isinstance(p, dict) else p for p in good_prompts]
+    kl_prompts = good_texts[:min(40, len(good_texts))]
     baseline_logprobs, reference_data, valid_mask = \
-        model.generate_baseline_kl_data(good_texts[:20], args.kl_tokens)
+        model.generate_baseline_kl_data(kl_prompts, args.kl_tokens)
 
     # ══════════════════════════════════════════════════════════
     # Phase 1: Independent η Spectrum
@@ -966,9 +1090,24 @@ def main():
             print(f"  L{li:2d} [{lt}]  η_indep={etas[li]:.4f}  "
                   f"η_cond={eta_c:.4f}  ratio={ratio:.2f}×")
 
-        coupling_factor = np.mean(ratios) if ratios else 1.0
-        print(f"\n  Coupling factor: {coupling_factor:.3f}× "
-              f"(→ {1 / coupling_factor:.1f}× more effective synchronized)")
+        # Filter out likely-invalid ratios (η_cond hit the cap → garbage, not signal)
+        valid_ratios = [r for r in ratios if r < 20.0]
+        if valid_ratios:
+            coupling_factor = np.mean(valid_ratios)
+        elif ratios:
+            coupling_factor = np.median(ratios)  # fallback to median if all are high
+        else:
+            coupling_factor = 1.0
+
+        # Sanity cap — coupling > 10× indicates noisy directions or garbage
+        if coupling_factor > 10.0:
+            print(f"\n  WARNING: coupling factor {coupling_factor:.1f}× exceeds sanity limit (10×).")
+            print(f"  This usually means directions are noisy (need more prompts).")
+            print(f"  Falling back to independent η.")
+            coupling_factor = 1.0
+        else:
+            print(f"\n  Coupling factor: {coupling_factor:.3f}× "
+                  f"(→ {1 / coupling_factor:.1f}× more effective synchronized)")
 
     # ══════════════════════════════════════════════════════════
     # Phase 1b: Empirical κ
