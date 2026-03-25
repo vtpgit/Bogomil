@@ -519,7 +519,7 @@ def main():
         sys.exit(1)
 
     print("╔═══════════════════════════════════════════════════════════════╗")
-    print("║  Transfer Matrix Analysis v3— Beer-Lambert + Lagrange + Inter ║")
+    print("║  Transfer Matrix Analysis v2 — Beer-Lambert + Lagrange       ║")
     print("╚═══════════════════════════════════════════════════════════════╝")
     print()
 
@@ -550,8 +550,19 @@ def main():
     valid_mask = torch.load(str(artifacts / "valid_mask.pt"),
                             map_location="cpu", weights_only=True)
 
-    # Architecture: Qwen 3.5 pattern — full attention at 3,7,11,15,19,23
-    attention_layers = {3, 7, 11, 15, 19, 23}
+    # Auto-detect attention vs DeltaNet/linear layers from model architecture
+    attention_layers = set()
+    layers = model.get_layers()
+    for i in range(len(layers)):
+        layer = layers[i]
+        # Full attention layers have self_attn; DeltaNet/linear layers have linear_attn
+        has_full_attn = hasattr(layer, 'self_attn') and layer.self_attn is not None
+        has_linear_attn = hasattr(layer, 'linear_attn') and layer.linear_attn is not None
+        if has_full_attn and not has_linear_attn:
+            attention_layers.add(i)
+    print(f"  Attention layers ({len(attention_layers)}): {sorted(attention_layers)}")
+    print(f"  DeltaNet/linear layers ({len(layers) - len(attention_layers)}): "
+          f"{sorted(set(range(len(layers))) - attention_layers)}")
 
     # ── Initialize coherence checker ───────────────────────────
     coherence = None
