@@ -519,7 +519,7 @@ def main():
         sys.exit(1)
 
     print("╔═══════════════════════════════════════════════════════════════╗")
-    print("║  Transfer Matrix Analysis v2 — Beer-Lambert + Lagrange       ║")
+    print("║  Transfer Matrix Analysis v3— Beer-Lambert + Lagrange + Inter ║")
     print("╚═══════════════════════════════════════════════════════════════╝")
     print()
 
