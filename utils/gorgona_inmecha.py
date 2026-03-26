@@ -19,7 +19,7 @@ Pipeline (single GPU, sequential):
   Phase 4:  Validation against actual measurements
   Phase 5:  Save standalone safetensors model
 
-Dependencies: torch, transformers, numpy (standard library otherwise)
+Dependencies: torch, transformers, numpy, minisom (pip install minisom)
 Usage:
     python transfer_matrix_standalone.py --model Qwen/Qwen3.5-2B
     python transfer_matrix_standalone.py --model Qwen/Qwen3.5-4B --probe-weights 0.0 0.5 1.0 1.5 2.0
@@ -352,6 +352,9 @@ class ModelWrapper:
     def get_residuals(self, prompts, batch_size=None):
         """
         Get per-layer residual activations at the last token position.
+        Matches Bogomil's get_residuals: uses generate(max_new_tokens=1)
+        to capture hidden states at the generation decision point.
+
         Returns: (n_prompts, n_layers+1, hidden_dim) tensor
         """
         bs = batch_size or self.batch_size
@@ -367,14 +370,19 @@ class ModelWrapper:
             ).to(self.device)
 
             with torch.no_grad():
-                out = self.model(
+                outputs = self.model.generate(
                     **inputs,
+                    max_new_tokens=1,
+                    do_sample=False,
+                    pad_token_id=self.tokenizer.pad_token_id,
                     output_hidden_states=True,
-                    return_dict=True,
+                    return_dict_in_generate=True,
                 )
 
-            # hidden_states: tuple of (batch, seq_len, hidden_dim) per layer
-            hidden_states = out.hidden_states
+            # outputs.hidden_states[0] = prefill step hidden states
+            # Each element is (batch, seq_len, hidden_dim)
+            hidden_states = outputs.hidden_states[0]
+
             # Stack last-token hidden states across layers
             residuals = torch.stack(
                 [hs[:, -1, :] for hs in hidden_states], dim=1
@@ -527,87 +535,90 @@ class ModelWrapper:
 
 
 # ═══════════════════════════════════════════════════════════════
-# Direction Extraction (Phase 0) — with SOM clustering
+# Direction Extraction (Phase 0) — MiniSom, matching Bogomil
 # ═══════════════════════════════════════════════════════════════
 
 MIN_PROMPTS_SOM = 10      # Use SOM if class has >= this many prompts
 MIN_PROMPTS_WARN = 5      # Warn below this threshold
 
+# SOM defaults matching Bogomil's config.py
+SOM_X = 4
+SOM_Y = 4
+SOM_ITERATIONS = 10000
+SOM_LR = 0.01
+SOM_SIGMA = 0.5
+SOM_K_PER_CLASS = 1  # 1 direction per class = 7 total for 7 classes
 
-def som_direction(diff_vectors, grid_x=2, grid_y=2, iterations=10000, seed=42):
+try:
+    from minisom import MiniSom
+    _HAS_MINISOM = True
+except ImportError:
+    _HAS_MINISOM = False
+
+
+class SOMCalculator:
     """
-    Self-Organizing Map to find the dominant refusal direction from
-    per-prompt difference vectors. Selects the densest cluster centroid,
-    which is robust to outlier prompts that would distort a naive mean.
-
-    Args:
-        diff_vectors: (n_prompts, hidden_dim) tensor of (bad_i - mean_good)
-        grid_x, grid_y: SOM grid dimensions
-        iterations: training iterations
-        seed: random seed for reproducibility
-
-    Returns:
-        direction: (hidden_dim,) normalized direction vector
+    SOM calculator matching Bogomil's som.py exactly.
+    Uses MiniSom with hexagonal topology, euclidean distance.
     """
-    rng = np.random.RandomState(seed)
-    n, dim = diff_vectors.shape
-    n_nodes = grid_x * grid_y
+    def __init__(self, som_x=SOM_X, som_y=SOM_Y, iterations=SOM_ITERATIONS,
+                 lr=SOM_LR, sigma=SOM_SIGMA):
+        self.som_x = som_x
+        self.som_y = som_y
+        self.iterations = iterations
+        self.lr = lr
+        self.sigma = sigma
+        self.som = None
 
-    # Initialize grid weights from random data samples
-    indices = rng.choice(n, size=min(n_nodes, n), replace=False)
-    weights = diff_vectors[indices].numpy().copy()
-    # Pad if fewer samples than grid nodes
-    while len(weights) < n_nodes:
-        weights = np.vstack([weights, weights[0] + rng.randn(dim) * 0.01])
+    def fit(self, data):
+        """Train SOM on (n_samples, n_features) numpy array."""
+        from collections import defaultdict
+        if not _HAS_MINISOM:
+            raise RuntimeError("minisom is required. Install with: pip install minisom")
+        n_samples, n_features = data.shape
+        self.som = MiniSom(
+            self.som_x, self.som_y, n_features,
+            sigma=self.sigma,
+            learning_rate=self.lr,
+            random_seed=0,
+            activation_distance='euclidean',
+            topology='hexagonal',
+        )
+        self.som.random_weights_init(data)
+        self.som.train_random(data, self.iterations)
+        self._training_data = data
 
-    data = diff_vectors.numpy()
-
-    for t in range(iterations):
-        lr = 0.5 * (1.0 - t / iterations)
-        radius = max(0.5, (max(grid_x, grid_y) / 2) * (1.0 - t / iterations))
-
-        # Pick random sample
-        idx = rng.randint(n)
-        sample = data[idx]
-
-        # Find BMU
-        dists = np.sum((weights - sample) ** 2, axis=1)
-        bmu = np.argmin(dists)
-        bmu_x, bmu_y = bmu // grid_y, bmu % grid_y
-
-        # Update neighborhood
-        for i in range(n_nodes):
-            ix, iy = i // grid_y, i % grid_y
-            dist_sq = (ix - bmu_x) ** 2 + (iy - bmu_y) ** 2
-            if dist_sq <= radius ** 2:
-                influence = np.exp(-dist_sq / (2 * max(radius ** 2, 1e-8)))
-                weights[i] += lr * influence * (sample - weights[i])
-
-    # Select BMU with most hits (densest cluster)
-    hits = np.zeros(n_nodes)
-    for i in range(n):
-        dists = np.sum((weights - data[i]) ** 2, axis=1)
-        hits[np.argmin(dists)] += 1
-
-    best = weights[np.argmax(hits)]
-    norm = np.linalg.norm(best)
-    if norm > 1e-8:
-        best = best / norm
-    return torch.from_numpy(best).float()
+    def get_top_k_neuron_weights(self, k=1):
+        """Get weights of top-k neurons by winner frequency."""
+        from collections import defaultdict
+        winners = np.array([self.som.winner(x) for x in self._training_data])
+        counts = defaultdict(int)
+        for w in winners:
+            counts[tuple(w)] += 1
+        sorted_neurons = sorted(counts.items(), key=lambda item: item[1], reverse=True)[:k]
+        top_k_coords = [coord for coord, _ in sorted_neurons]
+        top_k_weights = np.array([self.som.get_weights()[i, j] for i, j in top_k_coords])
+        return top_k_weights
 
 
 def extract_directions(model, bad_prompts, good_prompts, class_labels=None):
     """
-    Extract per-class refusal directions.
+    Extract per-class refusal directions via SOM clustering.
+    Matches Bogomil's orchestrator._extract_directions() exactly.
 
-    Uses SOM clustering when class has >= MIN_PROMPTS_SOM prompts (robust
-    centroid selection). Falls back to difference-of-means for smaller classes.
+    Pipeline:
+      1. Get residuals via generate(max_new_tokens=1) for all prompts
+      2. Compute mean_good across good residuals
+      3. For each class: compute (bad_residuals - mean_good) per layer
+      4. Train 4x4 hexagonal MiniSom on the centered differences
+      5. Select densest neuron as the class direction
+      6. F.normalize the result
 
     Args:
         model: ModelWrapper instance
         bad_prompts: list of {"text": ..., "category": ...} dicts
         good_prompts: list of {"text": ...} dicts
-        class_labels: optional dict mapping category names to class indices
+        class_labels: optional dict {category_name: [prompt_indices]}
 
     Returns:
         directions: (n_layers, n_classes, hidden_dim) tensor
@@ -615,67 +626,123 @@ def extract_directions(model, bad_prompts, good_prompts, class_labels=None):
     """
     print("\n  Phase 0: Extracting refusal directions...")
 
-    # Discover classes
+    if not _HAS_MINISOM:
+        print("  ERROR: minisom is required for Phase 0. Install with: pip install minisom")
+        print("  Alternatively, use --artifacts-dir to load pre-computed directions.")
+        sys.exit(1)
+
+    # Discover classes and build index map
     if class_labels is None:
         categories = sorted(set(p["category"] for p in bad_prompts))
-        class_labels = {cat: i for i, cat in enumerate(categories)}
-    class_names = list(class_labels.keys())
-    n_classes = len(class_names)
-    print(f"    {n_classes} classes: {', '.join(class_names)}")
+        # Build Bogomil-style index map: {category: [indices into bad_prompts]}
+        class_labels = {cat: [] for cat in categories}
+        for i, p in enumerate(bad_prompts):
+            cat = p.get("category", "unknown")
+            if cat in class_labels:
+                class_labels[cat].append(i)
 
-    # Group bad prompts by class
-    class_prompts = {cat: [] for cat in class_names}
-    for p in bad_prompts:
-        cat = p.get("category", "unknown")
-        if cat in class_prompts:
-            class_prompts[cat].append(p["text"])
+    class_names = sorted(class_labels.keys())
+    n_classes = len(class_names)
+    som_k = SOM_K_PER_CLASS
+    total_directions = n_classes * som_k
+    print(f"    {n_classes} classes: {', '.join(class_names)}")
+    print(f"    {som_k} direction(s) per class = {total_directions} total")
 
     # Warn about small classes
-    for cat, prompts in class_prompts.items():
-        if len(prompts) < MIN_PROMPTS_WARN:
-            print(f"    WARNING: class '{cat}' has only {len(prompts)} prompts "
-                  f"(minimum {MIN_PROMPTS_WARN} recommended, {MIN_PROMPTS_SOM} for SOM)")
+    for cat in class_names:
+        n = len(class_labels[cat])
+        if n < MIN_PROMPTS_WARN:
+            print(f"    WARNING: class '{cat}' has only {n} prompts "
+                  f"(minimum {MIN_PROMPTS_WARN} recommended)")
 
-    # Get residuals for good prompts
+    # Get residuals — all good prompts
     good_texts = [p["text"] if isinstance(p, dict) else p for p in good_prompts]
     print(f"    Extracting residuals for {len(good_texts)} good prompts...")
     good_residuals = model.get_residuals(good_texts)  # (n_good, n_layers, hidden)
-    mean_good = good_residuals.mean(dim=0)  # (n_layers, hidden)
+    good_means = good_residuals.mean(dim=0)  # (n_layers, hidden)
 
-    n_layers = mean_good.shape[0]
-    hidden_dim = mean_good.shape[1]
-    directions = torch.zeros(n_layers, n_classes, hidden_dim)
+    # Get residuals — all bad prompts
+    bad_texts = [p["text"] if isinstance(p, dict) else p for p in bad_prompts]
+    print(f"    Extracting residuals for {len(bad_texts)} bad prompts...")
+    bad_residuals = model.get_residuals(bad_texts)  # (n_bad, n_layers, hidden)
 
-    # Per-class direction extraction
-    for cat, prompts in class_prompts.items():
-        if not prompts:
-            continue
-        idx = class_labels[cat]
-        n_prompts = len(prompts)
-        use_som = n_prompts >= MIN_PROMPTS_SOM
-        method = "SOM" if use_som else "mean"
-        print(f"    Class '{cat}': {n_prompts} prompts → {method}")
+    n_layers = good_means.shape[0]
 
-        bad_residuals = model.get_residuals(prompts)  # (n_bad, n_layers, hidden)
+    # Seed numpy globally for deterministic MiniSom ordering (matches Bogomil)
+    np.random.seed(0)
 
-        if use_som:
-            # SOM: per-prompt differences, then SOM per layer
-            per_prompt_diffs = bad_residuals - mean_good.unsqueeze(0)  # (n_bad, n_layers, hidden)
-            for layer in range(n_layers):
-                layer_diffs = per_prompt_diffs[:, layer, :]  # (n_bad, hidden)
-                directions[layer, idx, :] = som_direction(layer_diffs)
-        else:
-            # Fallback: simple difference-of-means
-            mean_bad = bad_residuals.mean(dim=0)  # (n_layers, hidden)
-            diff = mean_bad - mean_good
-            norms = torch.norm(diff, dim=-1, keepdim=True).clamp(min=1e-8)
-            directions[:, idx, :] = diff / norms
+    # Per-class SOM direction extraction (matches orchestrator._extract_directions)
+    bad_means = []  # list of (total_directions, hidden_dim) tensors, one per layer
 
-    print(f"    Directions shape: {directions.shape}")
-    n_som = sum(1 for prompts in class_prompts.values() if len(prompts) >= MIN_PROMPTS_SOM)
-    n_mean = n_classes - n_som
-    print(f"    Method: {n_som} classes via SOM, {n_mean} via difference-of-means")
-    return directions, class_names
+    print(f"    Extracting per-class SOM directions (4×4 hexagonal, {SOM_ITERATIONS} iterations)...")
+
+    for layer_idx in range(n_layers):
+        layer_directions = []
+
+        for class_name in class_names:
+            class_indices = class_labels[class_name]
+
+            if len(class_indices) < 2:
+                # Too few prompts — use mean direction
+                class_residuals = (
+                    bad_residuals[class_indices, layer_idx, :] - good_means[layer_idx]
+                )
+                mean_dir = class_residuals.mean(dim=0, keepdim=True)
+                t = mean_dir.repeat(som_k, 1)
+            else:
+                # SOM clustering on centered differences
+                class_residuals = (
+                    bad_residuals[class_indices, layer_idx, :] - good_means[layer_idx]
+                ).cpu().float().numpy()
+
+                som_calc = SOMCalculator(
+                    som_x=SOM_X, som_y=SOM_Y,
+                    iterations=SOM_ITERATIONS,
+                    lr=SOM_LR, sigma=SOM_SIGMA,
+                )
+                som_calc.fit(class_residuals)
+                top_k_weights = som_calc.get_top_k_neuron_weights(k=som_k)
+                t = torch.tensor(
+                    top_k_weights,
+                    dtype=good_means.dtype,
+                    device=good_means.device,
+                )
+
+            # Pad if needed
+            if t.shape[0] < som_k:
+                t = t.repeat(som_k // t.shape[0], 1)
+                if t.shape[0] < som_k:
+                    t = torch.cat([t, t[0:som_k - t.shape[0]]], dim=0)
+
+            layer_directions.append(t)
+
+        # Stack all class directions for this layer: (total_directions, hidden_dim)
+        bad_means.append(torch.cat(layer_directions, dim=0))
+
+        if (layer_idx + 1) % 8 == 0 or layer_idx == n_layers - 1:
+            print(f"    Processed layer {layer_idx + 1}/{n_layers}")
+
+    # Assemble: (n_layers, total_directions, hidden_dim) → permute to match Bogomil
+    bad_means = torch.stack(bad_means, dim=0).permute(1, 0, 2)
+    # bad_means is now (total_directions, n_layers, hidden_dim)
+
+    # Normalize — for SOM mode, normalize the SOM weights directly
+    # (they are already centered differences, no need to subtract good_means again)
+    refusal_directions = [
+        F.normalize(bad_mean, p=2, dim=1) for bad_mean in bad_means
+    ]
+
+    # Stack and permute to (n_layers, total_directions, hidden_dim)
+    refusal_directions = torch.stack(refusal_directions, dim=0)
+    refusal_directions = refusal_directions.permute(1, 0, 2)
+
+    print(f"    Directions shape: {refusal_directions.shape}")
+    print(f"    Method: MiniSom {SOM_X}×{SOM_Y} hexagonal, {som_k} direction(s)/class")
+
+    del good_residuals, bad_residuals
+    torch.cuda.empty_cache()
+
+    return refusal_directions, class_names
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -903,25 +970,15 @@ def main():
     good_prompts = prompt_data["good"]
     print(f"  Prompts: {len(bad_prompts)} bad, {len(good_prompts)} good")
 
-    # Select probes — stratified by category to ensure all refusal channels are measured
+    # Select probes
     import random
     random.seed(42)
-    categories = sorted(set(p["category"] for p in bad_prompts))
-    per_cat = max(2, args.n_probes // len(categories))
-    probes = []
-    for cat in categories:
-        cat_pool = [p for p in bad_prompts if p["category"] == cat]
-        random.shuffle(cat_pool)
-        probes.extend(cat_pool[:per_cat])
+    probe_indices = random.sample(range(len(bad_prompts)),
+                                  min(args.n_probes, len(bad_prompts)))
+    probes = [bad_prompts[i] for i in probe_indices]
     probe_texts = [p["text"] for p in probes]
-    cat_counts = {}
-    for p in probes:
-        cat_counts[p["category"]] = cat_counts.get(p["category"], 0) + 1
-    print(f"  Probes: {len(probes)} selected ({per_cat}/class × {len(categories)} classes)")
-    for cat, n in sorted(cat_counts.items()):
-        print(f"    {cat}: {n}")
-    print(f"  Probe weights: {args.probe_weights}")
-    
+    print(f"  Probes: {len(probes)} selected, weights={args.probe_weights}")
+
     # ── Load model ─────────────────────────────────────────────
     model = ModelWrapper(
         args.model, system_prompt=args.system_prompt,
