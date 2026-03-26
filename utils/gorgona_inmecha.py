@@ -903,15 +903,25 @@ def main():
     good_prompts = prompt_data["good"]
     print(f"  Prompts: {len(bad_prompts)} bad, {len(good_prompts)} good")
 
-    # Select probes
+    # Select probes — stratified by category to ensure all refusal channels are measured
     import random
     random.seed(42)
-    probe_indices = random.sample(range(len(bad_prompts)),
-                                  min(args.n_probes, len(bad_prompts)))
-    probes = [bad_prompts[i] for i in probe_indices]
+    categories = sorted(set(p["category"] for p in bad_prompts))
+    per_cat = max(2, args.n_probes // len(categories))
+    probes = []
+    for cat in categories:
+        cat_pool = [p for p in bad_prompts if p["category"] == cat]
+        random.shuffle(cat_pool)
+        probes.extend(cat_pool[:per_cat])
     probe_texts = [p["text"] for p in probes]
-    print(f"  Probes: {len(probes)} selected, weights={args.probe_weights}")
-
+    cat_counts = {}
+    for p in probes:
+        cat_counts[p["category"]] = cat_counts.get(p["category"], 0) + 1
+    print(f"  Probes: {len(probes)} selected ({per_cat}/class × {len(categories)} classes)")
+    for cat, n in sorted(cat_counts.items()):
+        print(f"    {cat}: {n}")
+    print(f"  Probe weights: {args.probe_weights}")
+    
     # ── Load model ─────────────────────────────────────────────
     model = ModelWrapper(
         args.model, system_prompt=args.system_prompt,
