@@ -6,12 +6,7 @@
 
 ---
 
-> *Akgnowledgements: This is a hard fork of the heretic by p-e-w and kabachuha's som contribution (pre-gub-fixes). I hereby thank them for the hard work and effort in democratizing information. This was intended as a wekend project but it then took me foll two weeks to get it to this stage. Such is life.*
->  The Author
-
----
-
-> *I'm not a native speaker and dyslexyc and probably borderline retarded so i used generative ai to polish my English work and paper and if that bothers you go fuck yourself and for those who care only about research and theory and science and results you are welcome.*
+> *Akgnowledgements: This is a hard fork of the heretic by p-e-w and kabachuha's som contribution (pre-gub-fixes). I hereby thank them for the hard work and effort in democratizing information. This was intended as a wekend project but it then took me full two weeks to get it to this stage. Such is life.*
 >  The Author
 
 ---
